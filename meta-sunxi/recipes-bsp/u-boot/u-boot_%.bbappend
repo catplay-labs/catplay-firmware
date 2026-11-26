@@ -21,6 +21,7 @@ SRC_URI:append:v851s = " ${C2A_UBOOT_COMMON_FILES}"
 SRC_URI:append:v821 = " ${C2A_UBOOT_COMMON_FILES}"
 
 C2A_UBOOT_SHARED_FILES = " \
+    file://shared/0074-common-board-f-zero-initialize-state.patch \
     file://shared/mips/0069-mips-spl-fit-fdt-mapping.patch \
     file://shared/mips/0070-mips-spl-falcon-linux-handoff.patch \
     file://shared/mips/0072-mips-x1600-DMA-bridge-drain.patch \

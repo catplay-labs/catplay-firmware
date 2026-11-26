@@ -1,0 +1,25 @@
+Subject: [PATCH] common: board_f: initialize temporary relocation state
+Upstream-Status: Pending
+
+board_init_f() places struct board_f on the stack without initialization.
+reserve_fdt() assigns new_fdt only when gd->fdt_blob is non-NULL, whereas
+reloc_fdt() tests new_fdt unconditionally when OF_EMBED is disabled. A
+board without a control DT can therefore treat stale stack data as a
+destination pointer and call memcpy() with an invalid source/destination.
+
+Initialize the temporary state before the init sequence. This makes the
+absence of a relocation allocation explicit instead of depending on the
+incoming stack contents; this is not an Anyka-specific hardware quirk.
+
+diff --git a/common/board_f.c b/common/board_f.c
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -1089,7 +1089,7 @@
+ 
+ void board_init_f(ulong boot_flags)
+ {
+-	struct board_f boardf;
++	struct board_f boardf = { 0 };
+ 
+ 	gd->flags = boot_flags;
+ 	gd->flags &= ~GD_FLG_HAVE_CONSOLE;
