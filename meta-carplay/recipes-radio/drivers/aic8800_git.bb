@@ -17,6 +17,8 @@ SRC_URI = " \
     file://config.patch \
     file://d80-rf-calib-file.patch \
     file://rwnx_cfg80211_init.patch \
+    file://rx-ip-alignment.patch \
+    file://tx-headroom-alignment.patch \
 "
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/aic8800:"

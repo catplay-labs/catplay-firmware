@@ -1,0 +1,105 @@
+Subject: [PATCH] aic8800: align Ethernet buffers at strict-alignment handoffs
+
+QoS decapsulation and A-MSDU subframes can leave IP headers at2mod4.
+Normalize completed Ethernet packets, preserving raw SDIO alignment and
+ownership on allocation failure. Resent packets also need aligned MAC
+headers before ndo_select_queue: the old ARM headroom was an odd87B.
+
+Upstream-Status: Pending
+
+diff --git a/aic8800_fdrv/rwnx_rx.c b/aic8800_fdrv/rwnx_rx.c
+--- a/aic8800_fdrv/rwnx_rx.c
++++ b/aic8800_fdrv/rwnx_rx.c
+@@ -8,6 +8,7 @@
+  ******************************************************************************
+  */
+ #include <linux/dma-mapping.h>
++#include <linux/align.h>
+ #include <linux/ieee80211.h>
+ #include <linux/etherdevice.h>
+ #include <net/ieee80211_radiotap.h>
+@@ -33,6 +34,34 @@
+ #ifndef IEEE80211_MAX_CHAINS
+ #define IEEE80211_MAX_CHAINS 4
+ #endif
++
++/* The old resend allocation reserved87B on ARM, making Ethernet odd.
++ * Keep enough TX headroom while aligning MAC/IP for the TX queue selector.
++ */
++static unsigned int rwnx_rx_resend_headroom(void)
++{
++	return ALIGN(sizeof(struct rwnx_txhdr) + RWNX_SWTXHDR_ALIGN_SZ +
++		     3 + 24 + 8, sizeof(u32)) + NET_IP_ALIGN;
++}
++
++/* Consume skb; return its aligned replacement or NULL after dropping it.
++ * Keep raw SDIO headers aligned: normalize only decapsulated Ethernet frames.
++ */
++static struct sk_buff *rwnx_rx_align_ethernet(struct sk_buff *skb,
++					   struct rwnx_vif *rwnx_vif)
++{
++	struct sk_buff *aligned;
++	unsigned int headroom;
++
++	if (IS_ALIGNED((unsigned long)skb->data + ETH_HLEN, sizeof(u32)))
++		return skb;
++	headroom = ALIGN(skb_headroom(skb), sizeof(u32)) + NET_IP_ALIGN;
++	aligned = skb_copy_expand(skb, headroom, skb_tailroom(skb), GFP_ATOMIC);
++	dev_kfree_skb(skb);
++	if (!aligned)
++		rwnx_vif->net_stats.rx_dropped++;
++	return aligned;
++}
+ 
+ u8 dhcped; // = 0;
+ 
+@@ -353,8 +382,7 @@
+ 	//printk("resend\n");
+ 	/* resend pkt on wireless interface */
+ 	/* always need to copy buffer when forward=0 to get enough headrom for tsdesc */
+-	skb_copy = skb_copy_expand(rx_skb, sizeof(struct rwnx_txhdr) +
+-		RWNX_SWTXHDR_ALIGN_SZ + 3 + 24 + 8, 0, GFP_ATOMIC);
++	skb_copy = skb_copy_expand(rx_skb, rwnx_rx_resend_headroom(), 0, GFP_ATOMIC);
+ 
+ 	if (skb_copy) {
+ 		int res;
+@@ -495,6 +523,9 @@
+ 
+     while (!skb_queue_empty(&list)) {
+         cur_skb = __skb_dequeue(&list);
++        cur_skb = rwnx_rx_align_ethernet(cur_skb, rwnx_vif);
++        if (!cur_skb)
++            continue;
+ 
+         cur_skb->dev = rwnx_vif->ndev;
+         skb_reset_mac_header(cur_skb);//zsj
+@@ -624,8 +655,7 @@
+ 		if (resend) {
+ 			struct sk_buff *skb_copy;
+ 			/* always need to copy buffer when forward=0 to get enough headrom for tsdesc */
+-			skb_copy = skb_copy_expand(rx_skb, sizeof(struct rwnx_txhdr) +
+-				RWNX_SWTXHDR_ALIGN_SZ + 3 + 24 + 8, 0, GFP_ATOMIC);
++			skb_copy = skb_copy_expand(rx_skb, rwnx_rx_resend_headroom(), 0, GFP_ATOMIC);
+ 
+ 			if (skb_copy) {
+ 				int res;
+@@ -653,6 +683,9 @@
+ 
+ 		/* forward pkt to upper layer */
+ 		if (forward) {
++			rx_skb = rwnx_rx_align_ethernet(rx_skb, rwnx_vif);
++			if (!rx_skb)
++				continue;
+ 			#ifdef CONFIG_BR_SUPPORT
+ 						 void *br_port = NULL;
+ 
+@@ -1776,6 +1809,9 @@
+ 
+     while (!skb_queue_empty(&list)) {
+         rx_skb = __skb_dequeue(&list);
++        rx_skb = rwnx_rx_align_ethernet(rx_skb, rwnx_vif);
++        if (!rx_skb)
++            continue;
+ 
+     	rwnx_vif->net_stats.rx_packets++;
+     	rwnx_vif->net_stats.rx_bytes += rx_skb->len;

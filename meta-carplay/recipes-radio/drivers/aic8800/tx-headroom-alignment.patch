@@ -1,0 +1,31 @@
+Subject: [PATCH] aic8800: align down when pushing software TX headers
+
+The existing padding rounds an address up, but skb_push subtracts it.
+For odd packet addresses this leaves the pointer-bearing TX header at
+2mod4 and traps in aicwf_sdio_aggr on ARMv5. Subtract the current residue,
+preserving the payload position and the existing recorded headroom.
+Do not change the shared alignment macro or TX structure layout.
+
+Upstream-Status: Pending
+
+diff --git a/aic8800_fdrv/rwnx_tx.c b/aic8800_fdrv/rwnx_tx.c
+--- a/aic8800_fdrv/rwnx_tx.c
++++ b/aic8800_fdrv/rwnx_tx.c
+@@ -1290,7 +1290,7 @@
+ 
+ 	skb_pull(skb, 14);
+ 	//hdr_pads	= RWNX_SWTXHDR_ALIGN_PADS((long)eth);
+-	hdr_pads  = RWNX_SWTXHDR_ALIGN_PADS((long)skb->data);
++	hdr_pads = (unsigned long)skb->data & RWNX_SWTXHDR_ALIGN_MSK;
+ 	headroom  = sizeof(struct rwnx_txhdr) + hdr_pads;
+ 
+ 	skb_push(skb, headroom);
+@@ -1510,7 +1510,7 @@
+ 
+ 	skb_pull(skb, 14);
+ 	//hdr_pads  = RWNX_SWTXHDR_ALIGN_PADS((long)eth);
+-	hdr_pads  = RWNX_SWTXHDR_ALIGN_PADS((long)skb->data);
++	hdr_pads = (unsigned long)skb->data & RWNX_SWTXHDR_ALIGN_MSK;
+ 	headroom  = sizeof(struct rwnx_txhdr) + hdr_pads;
+ 
+ 	skb_push(skb, headroom);
