@@ -173,5 +173,8 @@ python do_x1600_bootargs() {
 }
 addtask x1600_bootargs after do_patch before do_configure
 
-# Keep the ARM32 LTO unlock last in the patch series.
+# Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"
+
+# Keep Anyka patches last for every machine.
+require linux-sunxi-anyka.inc

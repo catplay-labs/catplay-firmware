@@ -1,0 +1,218 @@
+Subject: [PATCH] reset: add Anyka AK3918 reset controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/reset/Kconfig                    |   7 ++
+ drivers/reset/Makefile                   |   1 +
+ drivers/reset/reset-anyka-ak3918.c       | 137 +++++++++++++++++++++++
+ include/dt-bindings/reset/anyka-ak3918.h |  18 +++
+ 4 files changed, 163 insertions(+)
+ create mode 100644 drivers/reset/reset-anyka-ak3918.c
+ create mode 100644 include/dt-bindings/reset/anyka-ak3918.h
+
+diff --git a/drivers/reset/Kconfig b/drivers/reset/Kconfig
+index d009eb084..12215447f 100644
+--- a/drivers/reset/Kconfig
++++ b/drivers/reset/Kconfig
+@@ -15,6 +15,13 @@ menuconfig RESET_CONTROLLER
+ 
+ if RESET_CONTROLLER
+ 
++config RESET_ANYKA_AK3918
++	bool "Anyka AK3918AV130 reset controller"
++	depends on ARCH_ANYKA
++	default y
++	help
++	  Enable the system-control reset provider for the Anyka AK3918AV130.
++
+ config RESET_A10SR
+ 	tristate "Altera Arria10 System Resource Reset"
+ 	depends on MFD_ALTERA_A10SR || COMPILE_TEST
+diff --git a/drivers/reset/Makefile b/drivers/reset/Makefile
+index 3e52569bd..afa5cf6ab 100644
+--- a/drivers/reset/Makefile
++++ b/drivers/reset/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-y += core.o
++obj-$(CONFIG_RESET_ANYKA_AK3918) += reset-anyka-ak3918.o
+ obj-y += amlogic/
+ obj-y += hisilicon/
+ obj-y += spacemit/
+diff --git a/drivers/reset/reset-anyka-ak3918.c b/drivers/reset/reset-anyka-ak3918.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/reset/reset-anyka-ak3918.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Reset controller for the AK3918AV130 system-control reset register. */
++
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/reset-controller.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include <dt-bindings/reset/anyka-ak3918.h>
++
++#define AK3918_RESET_CTRL 0x20
++
++struct ak3918_reset {
++	struct reset_controller_dev rcdev;
++	void __iomem *base;
++	spinlock_t lock;
++};
++
++static inline struct ak3918_reset *
++to_ak3918_reset(struct reset_controller_dev *rcdev)
++{
++	return container_of(rcdev, struct ak3918_reset, rcdev);
++}
++
++static const unsigned int ak3918_reset_bits[AK3918_RESET_NUM] = {
++	[AK3918_RESET_TWI0] = 10,
++	[AK3918_RESET_TWI1] = 17,
++	[AK3918_RESET_TWI2] = 22,
++	[AK3918_RESET_SFC] = 5,
++	[AK3918_RESET_SFC_HSCLK] = 31,
++	[AK3918_RESET_MMC0] = 1,
++	[AK3918_RESET_MMC1] = 2,
++	[AK3918_RESET_MMC2] = 21,
++	[AK3918_RESET_UART0] = 7,
++	[AK3918_RESET_UART1] = 8,
++	[AK3918_RESET_UART2] = 18,
++	[AK3918_RESET_L2] = 9,
++	[AK3918_RESET_ENCRYPT] = 14,
++};
++
++static int ak3918_reset_update(struct reset_controller_dev *rcdev,
++			       unsigned long id, bool assert)
++{
++	struct ak3918_reset *rst = to_ak3918_reset(rcdev);
++	unsigned long flags;
++	u32 mask, val;
++	int ret = 0;
++
++	if (id >= AK3918_RESET_NUM)
++		return -EINVAL;
++
++	mask = BIT(ak3918_reset_bits[id]);
++	spin_lock_irqsave(&rst->lock, flags);
++	val = readl_relaxed(rst->base + AK3918_RESET_CTRL);
++	if (assert)
++		val |= mask;
++	else
++		val &= ~mask;
++	writel_relaxed(val, rst->base + AK3918_RESET_CTRL);
++	val = readl_relaxed(rst->base + AK3918_RESET_CTRL);
++	/* The cipher driver uses this line to fence its private DMA. */
++	if (id == AK3918_RESET_ENCRYPT && !!(val & mask) != assert)
++		ret = -EIO;
++	spin_unlock_irqrestore(&rst->lock, flags);
++
++	return ret;
++}
++
++static int ak3918_reset_assert(struct reset_controller_dev *rcdev,
++			       unsigned long id)
++{
++	return ak3918_reset_update(rcdev, id, true);
++}
++
++static int ak3918_reset_deassert(struct reset_controller_dev *rcdev,
++				 unsigned long id)
++{
++	return ak3918_reset_update(rcdev, id, false);
++}
++
++static int ak3918_reset_reset(struct reset_controller_dev *rcdev,
++			      unsigned long id)
++{
++	int ret;
++
++	ret = ak3918_reset_assert(rcdev, id);
++	if (ret)
++		return ret;
++
++	/* Match the AV130 SDK reset pulse. */
++	mdelay(1);
++
++	return ak3918_reset_deassert(rcdev, id);
++}
++
++static const struct reset_control_ops ak3918_reset_ops = {
++	.assert = ak3918_reset_assert,
++	.deassert = ak3918_reset_deassert,
++	.reset = ak3918_reset_reset,
++};
++
++static int ak3918_reset_probe(struct platform_device *pdev)
++{
++	struct ak3918_reset *rst;
++
++	rst = devm_kzalloc(&pdev->dev, sizeof(*rst), GFP_KERNEL);
++	if (!rst)
++		return -ENOMEM;
++
++	/* SYSCTRL is intentionally shared with the clock and pinctrl providers. */
++	rst->base = of_iomap(pdev->dev.of_node, 0);
++	if (!rst->base)
++		return -ENOMEM;
++
++	spin_lock_init(&rst->lock);
++	rst->rcdev.owner = THIS_MODULE;
++	rst->rcdev.dev = &pdev->dev;
++	rst->rcdev.of_node = pdev->dev.of_node;
++	rst->rcdev.ops = &ak3918_reset_ops;
++	rst->rcdev.nr_resets = AK3918_RESET_NUM;
++
++	return devm_reset_controller_register(&pdev->dev, &rst->rcdev);
++}
++
++static const struct of_device_id ak3918_reset_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-reset" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_reset_of_match);
++
++static struct platform_driver ak3918_reset_driver = {
++	.probe = ak3918_reset_probe,
++	.driver = {
++		.name = "ak3918-reset",
++		.of_match_table = ak3918_reset_of_match,
++	},
++};
++builtin_platform_driver(ak3918_reset_driver);
++
++MODULE_AUTHOR("CatPlay");
+diff --git a/include/dt-bindings/reset/anyka-ak3918.h b/include/dt-bindings/reset/anyka-ak3918.h
+new file mode 100644
+--- /dev/null
++++ b/include/dt-bindings/reset/anyka-ak3918.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __DT_BINDINGS_RESET_ANYKA_AK3918_H
++#define __DT_BINDINGS_RESET_ANYKA_AK3918_H
++
++#define AK3918_RESET_TWI0 0
++#define AK3918_RESET_TWI1 1
++#define AK3918_RESET_TWI2 2
++#define AK3918_RESET_SFC 3
++#define AK3918_RESET_SFC_HSCLK 4
++#define AK3918_RESET_MMC0 5
++#define AK3918_RESET_MMC1 6
++#define AK3918_RESET_MMC2 7
++#define AK3918_RESET_UART0 8
++#define AK3918_RESET_UART1 9
++#define AK3918_RESET_UART2 10
++#define AK3918_RESET_L2    11
++#define AK3918_RESET_ENCRYPT 12
++#define AK3918_RESET_NUM   13
++
++#endif

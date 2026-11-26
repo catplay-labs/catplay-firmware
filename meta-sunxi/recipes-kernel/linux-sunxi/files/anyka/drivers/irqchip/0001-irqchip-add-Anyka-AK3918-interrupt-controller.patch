@@ -1,0 +1,271 @@
+Subject: [PATCH] irqchip: add Anyka AK3918 interrupt controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/irqchip/Makefile           |   1 +
+ drivers/irqchip/irq-anyka-ak3918.c | 231 +++++++++++++++++++++++++++++
+ 2 files changed, 232 insertions(+)
+ create mode 100644 drivers/irqchip/irq-anyka-ak3918.c
+
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 74912429c..67d94f731 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_IRQCHIP)			+= irqchip.o
++obj-$(CONFIG_ARCH_ANYKA)		+= irq-anyka-ak3918.o
+ 
+ obj-$(CONFIG_AL_FIC)			+= irq-al-fic.o
+ obj-$(CONFIG_ALPINE_MSI)		+= irq-alpine-msi.o
+diff --git a/drivers/irqchip/irq-anyka-ak3918.c b/drivers/irqchip/irq-anyka-ak3918.c
+new file mode 100644
+index 000000000..b897c2a93
+--- /dev/null
++++ b/drivers/irqchip/irq-anyka-ak3918.c
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* AK3918AV130 interrupt controller with banked interrupt sources. */
++
++#include <linux/module.h>
++#include <linux/bitops.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
++#include <linux/of_address.h>
++#include <linux/spinlock.h>
++
++#include <asm/exception.h>
++#include <asm/irq.h>
++
++#define AK3918_NR_BANKS		7
++#define AK3918_BANK_IRQS	32
++#define AK3918_NR_IRQS		(AK3918_NR_BANKS * AK3918_BANK_IRQS)
++#define AK3918_SSS_BANK		2
++#define AK3918_SSS_PARENT	17
++#define AK3918_TWI_BANK		6
++#define AK3918_TWI_PARENT	13
++
++#define AK3918_TOP_FIQ_MASK	0x00
++#define AK3918_TOP_IRQ_MASK	0x04
++#define AK3918_TOP_IRQ_STATUS	0x08
++
++static const unsigned int ak3918_bank_mask[] = {
++	0x04, 0x2c, 0x14, 0x2c, 0x24, 0x1c, 0x0c,
++};
++
++static const unsigned int ak3918_bank_status[] = {
++	0x08, 0x30, 0x18, 0x30, 0x28, 0x20, 0x10,
++};
++
++static void __iomem *ak3918_intc_base;
++static void __iomem *ak3918_sysctrl_base;
++static struct irq_domain *ak3918_intc_domain;
++static DEFINE_RAW_SPINLOCK(ak3918_intc_lock);
++
++static void __iomem *ak3918_bank_base(unsigned int bank)
++{
++	/* Only the SYSCTRL interrupt bank lives outside the INT block. */
++	return bank == 1 ? ak3918_sysctrl_base : ak3918_intc_base;
++}
++
++static inline irq_hw_number_t ak3918_make_hwirq(unsigned int bank,
++						unsigned int bit)
++{
++	return bank * AK3918_BANK_IRQS + bit;
++}
++
++static inline unsigned int ak3918_hwirq_bank(irq_hw_number_t hwirq)
++{
++	return hwirq / AK3918_BANK_IRQS;
++}
++
++static inline unsigned int ak3918_hwirq_bit(irq_hw_number_t hwirq)
++{
++	return hwirq % AK3918_BANK_IRQS;
++}
++
++static void ak3918_posted_write_flush(void)
++{
++	if (ak3918_sysctrl_base)
++		readl_relaxed(ak3918_sysctrl_base);
++	else
++		readl_relaxed(ak3918_intc_base + AK3918_TOP_IRQ_MASK);
++}
++
++static void ak3918_irq_mask(struct irq_data *data)
++{
++	unsigned int bank = ak3918_hwirq_bank(data->hwirq);
++	unsigned int bit = ak3918_hwirq_bit(data->hwirq);
++	void __iomem *base;
++	unsigned long flags;
++	u32 mask;
++
++	if (bank >= AK3918_NR_BANKS)
++		return;
++	base = ak3918_bank_base(bank);
++	if (!base)
++		return;
++
++	raw_spin_lock_irqsave(&ak3918_intc_lock, flags);
++	mask = readl_relaxed(base + ak3918_bank_mask[bank]);
++	mask &= ~BIT(bit);
++	writel_relaxed(mask, base + ak3918_bank_mask[bank]);
++	ak3918_posted_write_flush();
++	raw_spin_unlock_irqrestore(&ak3918_intc_lock, flags);
++}
++
++static void ak3918_irq_unmask(struct irq_data *data)
++{
++	unsigned int bank = ak3918_hwirq_bank(data->hwirq);
++	unsigned int bit = ak3918_hwirq_bit(data->hwirq);
++	void __iomem *base;
++	unsigned long flags;
++	u32 mask;
++
++	if (bank >= AK3918_NR_BANKS)
++		return;
++	base = ak3918_bank_base(bank);
++	if (!base)
++		return;
++
++	raw_spin_lock_irqsave(&ak3918_intc_lock, flags);
++	mask = readl_relaxed(base + ak3918_bank_mask[bank]);
++	mask |= BIT(bit);
++	writel_relaxed(mask, base + ak3918_bank_mask[bank]);
++	if (bank == AK3918_TWI_BANK || bank == AK3918_SSS_BANK) {
++		mask = readl_relaxed(ak3918_intc_base + AK3918_TOP_IRQ_MASK);
++		mask |= bank == AK3918_TWI_BANK ? BIT(AK3918_TWI_PARENT) :
++			BIT(AK3918_SSS_PARENT);
++		writel_relaxed(mask, ak3918_intc_base + AK3918_TOP_IRQ_MASK);
++	}
++	ak3918_posted_write_flush();
++	raw_spin_unlock_irqrestore(&ak3918_intc_lock, flags);
++}
++
++static struct irq_chip ak3918_irq_chip = {
++	.name		= "ak3918-banked",
++	.irq_mask	= ak3918_irq_mask,
++	.irq_mask_ack	= ak3918_irq_mask,
++	.irq_unmask	= ak3918_irq_unmask,
++};
++
++static int ak3918_irq_map(struct irq_domain *domain, unsigned int virq,
++			  irq_hw_number_t hwirq)
++{
++	irq_set_chip_and_handler(virq, &ak3918_irq_chip, handle_level_irq);
++	irq_set_probe(virq);
++	return 0;
++}
++
++static int ak3918_irq_xlate(struct irq_domain *domain,
++			    struct device_node *controller,
++			    const u32 *intspec, unsigned int intsize,
++			    unsigned long *out_hwirq, unsigned int *out_type)
++{
++	unsigned int bit, bank;
++
++	if (intsize != 2)
++		return -EINVAL;
++
++	/* DT uses the vendor/mainline combiner convention: bit, bank. */
++	bit = intspec[0];
++	bank = intspec[1];
++	if (bank >= AK3918_NR_BANKS || bit >= AK3918_BANK_IRQS)
++		return -EINVAL;
++
++	*out_hwirq = ak3918_make_hwirq(bank, bit);
++	*out_type = IRQ_TYPE_LEVEL_HIGH;
++	return 0;
++}
++
++static const struct irq_domain_ops ak3918_irq_domain_ops = {
++	.map	= ak3918_irq_map,
++	.xlate	= ak3918_irq_xlate,
++};
++
++static void ak3918_dispatch_bank(unsigned int bank)
++{
++	void __iomem *base = ak3918_bank_base(bank);
++	u32 pending;
++
++	if (!base)
++		return;
++
++	pending = readl_relaxed(base + ak3918_bank_status[bank]);
++	pending &= readl_relaxed(base + ak3918_bank_mask[bank]);
++	while (pending) {
++		unsigned int bit = __ffs(pending);
++
++		pending &= ~BIT(bit);
++		generic_handle_domain_irq(ak3918_intc_domain,
++					  ak3918_make_hwirq(bank, bit));
++	}
++}
++
++static void __exception_irq_entry ak3918_handle_irq(struct pt_regs *regs)
++{
++	u32 pending;
++
++	pending = readl_relaxed(ak3918_intc_base + AK3918_TOP_IRQ_STATUS);
++	pending &= readl_relaxed(ak3918_intc_base + AK3918_TOP_IRQ_MASK);
++
++	if (pending & BIT(AK3918_SSS_PARENT)) {
++		ak3918_dispatch_bank(AK3918_SSS_BANK);
++		pending &= ~BIT(AK3918_SSS_PARENT);
++	}
++
++	/* TWI is an aggregate source on top-level IRQ 13. */
++	if (pending & BIT(AK3918_TWI_PARENT)) {
++		ak3918_dispatch_bank(AK3918_TWI_BANK);
++		pending &= ~BIT(AK3918_TWI_PARENT);
++	}
++
++	while (pending) {
++		unsigned int bit = __ffs(pending);
++
++		pending &= ~BIT(bit);
++		generic_handle_domain_irq(ak3918_intc_domain,
++					  ak3918_make_hwirq(0, bit));
++	}
++}
++
++static int __init ak3918_intc_init(struct device_node *node,
++				   struct device_node *parent)
++{
++	unsigned int bank;
++
++	ak3918_intc_base = of_iomap(node, 0);
++	if (!ak3918_intc_base)
++		return -ENXIO;
++
++	ak3918_sysctrl_base = of_iomap(node, 1);
++	if (!ak3918_sysctrl_base)
++		return -ENXIO;
++
++	/* Start from a known state; individual drivers unmask their lines. */
++	for (bank = 0; bank < AK3918_NR_BANKS; bank++)
++		writel_relaxed(0, ak3918_bank_base(bank) + ak3918_bank_mask[bank]);
++	writel_relaxed(0, ak3918_intc_base + AK3918_TOP_FIQ_MASK);
++	ak3918_posted_write_flush();
++
++	ak3918_intc_domain = irq_domain_add_linear(node,
++						   AK3918_NR_IRQS, &ak3918_irq_domain_ops, NULL);
++	if (!ak3918_intc_domain)
++		return -ENOMEM;
++
++	set_handle_irq(ak3918_handle_irq);
++	pr_info("AK3918AV130 banked IRQ controller initialized (%u IRQs)\n",
++		AK3918_NR_IRQS);
++	return 0;
++}
++
++IRQCHIP_DECLARE(ak3918av130_intc, "anyka,ak3918av130-top-intc",
++		ak3918_intc_init);
++
++MODULE_AUTHOR("CatPlay");
+-- 
+2.55.0
+

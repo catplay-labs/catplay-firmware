@@ -1,0 +1,1033 @@
+Subject: [PATCH] clk: anyka: add AK3918AV130 clock controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/clk/Kconfig                      |   1 +
+ drivers/clk/Makefile                     |   1 +
+ drivers/clk/anyka/Kconfig                |  12 +
+ drivers/clk/anyka/Makefile               |   2 +
+ drivers/clk/anyka/clk-ak3918av130.c      | 101 ++++++++
+ drivers/clk/anyka/clk-anyka.c            | 289 +++++++++++++++++++++++
+ drivers/clk/anyka/clk-anyka.h            |  57 +++++
+ include/dt-bindings/clock/anyka-ak3918.h |  39 +++
+ 8 files changed, 502 insertions(+)
+ create mode 100644 drivers/clk/anyka/Kconfig
+ create mode 100644 drivers/clk/anyka/Makefile
+ create mode 100644 drivers/clk/anyka/clk-ak3918av130.c
+ create mode 100644 drivers/clk/anyka/clk-anyka.c
+ create mode 100644 drivers/clk/anyka/clk-anyka.h
+ create mode 100644 include/dt-bindings/clock/anyka-ak3918.h
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index 1717ce75a..b17b4e56e 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -41,6 +41,7 @@ config COMMON_CLK_WM831X
+ 	  PMICs from Wolfson Microelectronics.
+ 
+ source "drivers/clk/versatile/Kconfig"
++source "drivers/clk/anyka/Kconfig"
+ 
+ config CLK_HSDK
+ 	bool "PLL Driver for HSDK platform"
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index cc108a75a..29962463a 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -112,6 +112,7 @@ obj-$(CONFIG_COMMON_CLK_XGENE)		+= clk-xgene.o
+ 
+ # please keep this section sorted lexicographically by directory path name
+ obj-y					+= actions/
++obj-$(CONFIG_COMMON_CLK_ANYKA)		+= anyka/
+ obj-y					+= analogbits/
+ obj-y					+= aspeed/
+ obj-$(CONFIG_COMMON_CLK_AT91)		+= at91/
+diff --git a/drivers/clk/anyka/Kconfig b/drivers/clk/anyka/Kconfig
+new file mode 100644
+index 000000000..f94c3da08
+--- /dev/null
++++ b/drivers/clk/anyka/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config COMMON_CLK_ANYKA
++	bool "Anyka AK39 family clocks"
++	depends on ARCH_ANYKA
++	default y
++	help
++	  Common Clock Framework support for the Anyka AK39 clock controller.
++
++	  The register layout and gate/reset semantics are shared by several
++	  generations. SoC-specific files only describe the small differences in
++	  the gate and reset maps.
+diff --git a/drivers/clk/anyka/Makefile b/drivers/clk/anyka/Makefile
+new file mode 100644
+index 000000000..05da45b6f
+--- /dev/null
++++ b/drivers/clk/anyka/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_COMMON_CLK_ANYKA) += clk-anyka.o clk-ak3918av130.o
+diff --git a/drivers/clk/anyka/clk-ak3918av130.c b/drivers/clk/anyka/clk-ak3918av130.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/clk/anyka/clk-ak3918av130.c
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* AK3918AV130's declarative gate/reset map. */
++
++#include <linux/module.h>
++#include <linux/clk-provider.h>
++#include <linux/init.h>
++#include <linux/of.h>
++
++#include <dt-bindings/clock/anyka-ak3918.h>
++
++#include "clk-anyka.h"
++
++#define AK3918_PLL2 \
++	[ANYKA_CLK_PLL2] = { \
++		.name = "anyka-ak3918av130-pll2", \
++		.kind = ANYKA_CLK_KIND_PLL2, \
++		.flags = CLK_IS_CRITICAL | CLK_RECALC_NEW_RATES, \
++	}
++
++#define AK3918_GCLK \
++	[ANYKA_CLK_GCLK] = { \
++		.name = "anyka-ak3918av130-gclk", \
++		.parent = "anyka-ak3918av130-pll2", \
++		.kind = ANYKA_CLK_KIND_GCLK, \
++		.flags = CLK_IS_CRITICAL, \
++	}
++
++#define AK3918_GATE(_id, _name, _bit) \
++	[(_id)] = { \
++		.name = "anyka-ak3918av130-" #_name, \
++		.parent = "anyka-ak3918av130-gclk", \
++		.kind = ANYKA_CLK_KIND_GATE, \
++		.gate_bit = (_bit), \
++	}
++
++#define AK3918_CRITICAL_GATE(_id, _name, _bit) \
++	[(_id)] = { \
++		.name = "anyka-ak3918av130-" #_name, \
++		.parent = "anyka-ak3918av130-gclk", \
++		.kind = ANYKA_CLK_KIND_GATE, \
++		.flags = CLK_IS_CRITICAL, \
++		.gate_bit = (_bit), \
++	}
++
++#define AK3918_PLL1(_id, _name, _kind) \
++	[(_id)] = { \
++		.name = "anyka-ak3918av130-" #_name, \
++		.kind = (_kind), \
++		.flags = CLK_IS_CRITICAL, \
++	}
++
++#define AK3918_PLL1_CHILD(_id, _name, _kind) \
++	[(_id)] = { \
++		.name = "anyka-ak3918av130-" #_name, \
++		.parent = "anyka-ak3918av130-pll1", \
++		.kind = (_kind), \
++		.flags = CLK_IS_CRITICAL, \
++	}
++
++static const struct anyka_clk_desc ak3918av130_clocks[AK3918_CLK_NUM] = {
++	AK3918_PLL2,
++	AK3918_GCLK,
++	AK3918_GATE(AK3918_CLK_GATE0, gate0, 0),
++	AK3918_GATE(AK3918_CLK_MMC0, mmc0, 1),
++	AK3918_GATE(AK3918_CLK_SD_ADC, sd_adc, 3),
++	AK3918_GATE(AK3918_CLK_SD_DAC, sd_dac, 4),
++	[AK3918_CLK_SPI0] = {
++		.name = "anyka-ak3918av130-spi0",
++		.parent = "anyka-ak3918av130-pll2",
++		.kind = ANYKA_CLK_KIND_SFC,
++		.gate_bit = 5,
++	},
++	AK3918_GATE(AK3918_CLK_UART0, uart0, 7),
++	AK3918_GATE(AK3918_CLK_ENCRYPT, encrypt, 14),
++	AK3918_GATE(AK3918_CLK_MAC, mac, 13),
++	AK3918_CRITICAL_GATE(AK3918_CLK_USB, usb, 15),
++	AK3918_GATE(AK3918_CLK_MIPI0, mipi0, 16),
++	AK3918_GATE(AK3918_CLK_UART2, uart2, 18),
++	AK3918_GATE(AK3918_CLK_SPI2, spi2, 20),
++	AK3918_GATE(AK3918_CLK_MIPI1, mipi1, 19),
++	AK3918_GATE(AK3918_CLK_MMC2, mmc2, 21),
++	AK3918_GATE(AK3918_CLK_TWI1, twi1, 17),
++	AK3918_GATE(AK3918_CLK_TWI2, twi2, 22),
++	AK3918_GATE(AK3918_CLK_MMC1, mmc1, 2),
++	AK3918_GATE(AK3918_CLK_SPI1, spi1, 6),
++	AK3918_GATE(AK3918_CLK_L2BUF, l2buf, 9),
++	AK3918_GATE(AK3918_CLK_TWI0, twi0, 10),
++	AK3918_GATE(AK3918_CLK_FFT, fft, 11),
++	AK3918_GATE(AK3918_CLK_GPIO, gpio, 12),
++	AK3918_GATE(AK3918_CLK_UART1, uart1, 8),
++	AK3918_GATE(AK3918_CLK_PDM, pdm, 23),
++	AK3918_PLL1(AK3918_CLK_PLL1, pll1, ANYKA_CLK_KIND_PLL1),
++	AK3918_PLL1_CHILD(AK3918_CLK_DPHY, dphy, ANYKA_CLK_KIND_PLL1_DPHY),
++	AK3918_PLL1_CHILD(AK3918_CLK_JCLK, jclk, ANYKA_CLK_KIND_PLL1_JCLK),
++	AK3918_PLL1_CHILD(AK3918_CLK_DDR2, ddr2, ANYKA_CLK_KIND_PLL1_DIV2),
++	AK3918_PLL1_CHILD(AK3918_CLK_HCLK, hclk, ANYKA_CLK_KIND_PLL1_DIV2),
++	AK3918_PLL1_CHILD(AK3918_CLK_DCLK, dclk, ANYKA_CLK_KIND_PLL1_DIV2),
++};
++
++static const struct anyka_clk_soc_data ak3918av130_clk_data = {
++	.name = "ak3918av130",
++	.clocks = ak3918av130_clocks,
++	.num_clocks = AK3918_CLK_NUM,
++};
++
++ANYKA_CLK_OF_DECLARE(ak3918av130, "anyka,ak3918av130-clk",
++		     ak3918av130_clk_data);
++
++MODULE_AUTHOR("CatPlay");
+diff --git a/drivers/clk/anyka/clk-anyka.c b/drivers/clk/anyka/clk-anyka.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/clk/anyka/clk-anyka.c
+@@ -0,0 +1,658 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Common Anyka AK39 clock controller.
++ *
++ * PLL2, GCLK and the SFC reference may be assigned before consumers probe.
++ * Shared-root runtime changes are rejected; CPU/DDR PLL1 is read-only.
++ * Missing assignments preserve the bootloader's existing rates.
++ */
++
++#include <linux/module.h>
++#include <linux/bitops.h>
++#include <linux/bitfield.h>
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include "clk-anyka.h"
++
++#define ANYKA_PLL2_CTRL 0x08
++#define ANYKA_PLL1_CTRL 0x04
++#define ANYKA_PLL3_CTRL 0x14
++#define ANYKA_GATE_CTRL 0x1c
++#define ANYKA_RESET_CTRL 0x20 /* diagnostic readback; reset owns writes */
++#define PLL_F_MASK GENMASK(12, 0)
++#define PLL_R_MASK GENMASK(18, 13)
++#define PLL_OD_MASK GENMASK(22, 19)
++#define GCLK_DIV_MASK GENMASK(24, 23)
++#define PLL1_CPU_1X_2X_SEL BIT(31)
++
++#define ANYKA_SFC_CTRL 0x0c
++#define ANYKA_PLL_BW 0xe0
++#define PLL2_BW_MASK GENMASK(11, 0)
++#define PLL2_UPDATE BIT(28)
++#define GCLK_UPDATE BIT(25)
++#define SFC_PHY_DIV_MASK GENMASK(17, 10)
++#define SFC_PHY_ENABLE BIT(18)
++#define SFC_PHY_UPDATE BIT(19)
++
++struct anyka_clk_controller {
++	spinlock_t lock;
++	/* Only the provider's own assigned-clock-rates may retune shared roots. */
++	bool initializing;
++	/* CCF ignores .set_rate() errors; validate this after OF assignments. */
++	int rate_error;
++};
++
++struct anyka_clk {
++	struct clk_hw hw;
++	void __iomem *base;
++	struct anyka_clk_controller *controller;
++	enum anyka_clk_kind kind;
++	unsigned long osc_rate;
++	unsigned int gate_bit;
++};
++
++#define to_anyka_clk(_hw) container_of(_hw, struct anyka_clk, hw)
++
++/* Rate programming: begin */
++struct anyka_pll2_params {
++	u32 nf, nr, od, bw;
++	unsigned long rate;
++};
++
++/* Use the AV130 vendor profile NR=3, OD=2, with a 500..2500 MHz VCO. */
++static int anyka_pll2_params(unsigned long osc, unsigned long rate,
++			     struct anyka_pll2_params *params)
++{
++	u64 nf, vco;
++
++	if (!osc || !rate)
++		return -EINVAL;
++	rate = min(rate, 800000000UL);
++	nf = div_u64((u64)rate * 6, osc);
++	vco = div_u64((u64)osc * nf, 3);
++	if (!nf || nf > 8192 || vco < 500000000 || vco > 2500000000ULL)
++		return -ERANGE;
++	params->nf = nf;
++	params->nr = 3;
++	params->od = 2;
++	params->bw = params->nf / 6 - 1;
++	params->rate = div_u64((u64)osc * nf, 6);
++	return 0;
++}
++
++/* Both GCLK and the SDK SFC reference clock divide their parent by 2*N. */
++static int anyka_divider_params(unsigned long parent, unsigned long target,
++				u32 max_div, unsigned long cap,
++				u32 *divider, unsigned long *actual)
++{
++	u64 div;
++
++	if (!parent || !target)
++		return -EINVAL;
++	target = min(target, cap);
++	div = DIV_ROUND_UP_ULL(parent, 2ULL * target);
++	/* CCF passes recalc_rate's truncated Hz back into set_rate. */
++	if (div > 1 && div_u64(parent, 2 * (div - 1)) == target)
++		div--;
++	if (!div || div > max_div)
++		return -ERANGE;
++	*divider = div;
++	*actual = parent / (2 * *divider);
++	return 0;
++}
++
++static int anyka_wait_clear(struct anyka_clk *clk, u32 offset, u32 mask)
++{
++	u32 value;
++
++	int ret = readl_poll_timeout_atomic(clk->base + offset, value,
++					  !(value & mask), 1, 1000);
++
++	if (ret)
++		pr_err("Anyka clock latch timed out: SYSCTRL%#x mask %#x\n", offset, mask);
++	return ret;
++}
++
++static int anyka_set_gclk_divider(struct anyka_clk *clk, u32 divider)
++{
++	u32 value;
++	int ret;
++
++	ret = anyka_wait_clear(clk, ANYKA_PLL2_CTRL, GCLK_UPDATE);
++	if (ret)
++		return ret;
++	value = readl_relaxed(clk->base + ANYKA_PLL2_CTRL);
++	value = (value & ~GCLK_DIV_MASK) | FIELD_PREP(GCLK_DIV_MASK, divider - 1);
++	writel_relaxed(value, clk->base + ANYKA_PLL2_CTRL);
++	writel_relaxed(value | GCLK_UPDATE, clk->base + ANYKA_PLL2_CTRL);
++	return anyka_wait_clear(clk, ANYKA_PLL2_CTRL, GCLK_UPDATE);
++}
++
++static int anyka_set_sfc_divider(struct anyka_clk *clk, u32 divider)
++{
++	u32 value, enabled;
++	int ret;
++
++	value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	enabled = value & SFC_PHY_ENABLE;
++	/* PLL2 retuning can leave UPDATE pending while PHY_ENABLE is set.
++	 * Disable PHY before waiting: the pending divider cannot latch otherwise.
++	 */
++	writel_relaxed(value & ~SFC_PHY_ENABLE, clk->base + ANYKA_SFC_CTRL);
++	ret = anyka_wait_clear(clk, ANYKA_SFC_CTRL, SFC_PHY_UPDATE);
++	if (ret)
++		return ret;
++	value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	value &= ~(SFC_PHY_DIV_MASK | SFC_PHY_ENABLE);
++	value |= FIELD_PREP(SFC_PHY_DIV_MASK, divider - 1);
++	/* The divider only latches with PHY_ENABLE clear, including RAM boots. */
++	writel_relaxed(value, clk->base + ANYKA_SFC_CTRL);
++	writel_relaxed(value | SFC_PHY_UPDATE, clk->base + ANYKA_SFC_CTRL);
++	ret = anyka_wait_clear(clk, ANYKA_SFC_CTRL, SFC_PHY_UPDATE);
++	if (!ret && enabled) {
++		value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++		writel_relaxed(value | enabled, clk->base + ANYKA_SFC_CTRL);
++		readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	}
++	return ret;
++}
++
++static int anyka_program_pll2(struct anyka_clk *clk,
++			      const struct anyka_pll2_params *params)
++{
++	u32 divider, needed, value;
++	int ret;
++
++	ret = anyka_wait_clear(clk, ANYKA_PLL1_CTRL, PLL2_UPDATE);
++	if (ret)
++		return ret;
++	/* Increase dividers BEFORE raising PLL2, avoiding transient overclock. */
++	value = readl_relaxed(clk->base + ANYKA_PLL2_CTRL);
++	divider = FIELD_GET(GCLK_DIV_MASK, value) + 1;
++	needed = DIV_ROUND_UP_ULL(params->rate, 400000000UL);
++	if (divider < needed) {
++		ret = anyka_set_gclk_divider(clk, needed);
++		if (ret)
++			return ret;
++	}
++	value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	divider = FIELD_GET(SFC_PHY_DIV_MASK, value) + 1;
++	needed = DIV_ROUND_UP_ULL(params->rate, 200000000UL);
++	if (divider < needed) {
++		ret = anyka_set_sfc_divider(clk, needed);
++		if (ret)
++			return ret;
++	}
++	value = readl_relaxed(clk->base + ANYKA_PLL2_CTRL);
++	value &= ~(PLL_F_MASK | PLL_R_MASK | PLL_OD_MASK);
++	value |= FIELD_PREP(PLL_F_MASK, params->nf - 1) |
++		 FIELD_PREP(PLL_R_MASK, params->nr - 1) |
++		 FIELD_PREP(PLL_OD_MASK, params->od - 1);
++	writel_relaxed(value, clk->base + ANYKA_PLL2_CTRL);
++	value = readl_relaxed(clk->base + ANYKA_PLL_BW);
++	value = (value & ~PLL2_BW_MASK) | FIELD_PREP(PLL2_BW_MASK, params->bw);
++	writel_relaxed(value, clk->base + ANYKA_PLL_BW);
++	/* PLL2's update strobe lives in PLL1_CTRL; preserve CPU/DDR settings. */
++	value = readl_relaxed(clk->base + ANYKA_PLL1_CTRL);
++	writel_relaxed(value | PLL2_UPDATE, clk->base + ANYKA_PLL1_CTRL);
++	return anyka_wait_clear(clk, ANYKA_PLL1_CTRL, PLL2_UPDATE);
++}
++
++/* Rate programming: end */
++
++static int anyka_rate_change_allowed(struct anyka_clk *clk)
++{
++	if (!clk->controller->initializing)
++		return -EBUSY;
++	return clk->controller->rate_error;
++}
++
++static long anyka_pll2_round_rate(struct clk_hw *hw, unsigned long rate,
++				  unsigned long *parent_rate)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	struct anyka_pll2_params params;
++	int ret = anyka_rate_change_allowed(clk);
++
++	/* of_clk_init applies these defaults again after provider init. */
++	if (ret == -EBUSY && !clk->controller->rate_error &&
++	    rate == clk_hw_get_rate(hw))
++		return rate;
++	if (ret)
++		return ret;
++	ret = anyka_pll2_params(clk->osc_rate, rate, &params);
++	if (ret)
++		clk->controller->rate_error = ret;
++	if (ret)
++		return ret;
++	return params.rate;
++}
++
++static int anyka_pll2_set_rate(struct clk_hw *hw, unsigned long rate,
++			       unsigned long parent_rate)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	struct anyka_pll2_params params;
++	unsigned long flags;
++	int ret;
++
++	ret = anyka_rate_change_allowed(clk);
++	if (ret)
++		return ret;
++	ret = anyka_pll2_params(clk->osc_rate, rate, &params);
++	if (ret || params.rate != rate) {
++		clk->controller->rate_error = ret ? ret : -EINVAL;
++		return clk->controller->rate_error;
++	}
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	ret = anyka_program_pll2(clk, &params);
++	if (ret)
++		clk->controller->rate_error = ret;
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++	return ret;
++}
++
++static long anyka_divider_round_rate(struct clk_hw *hw, unsigned long rate,
++				     unsigned long *parent_rate)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long actual;
++	bool sfc = clk->kind == ANYKA_CLK_KIND_SFC;
++	u32 divider;
++	int ret = anyka_rate_change_allowed(clk);
++
++	/* of_clk_init applies these defaults again after provider init. */
++	if (ret == -EBUSY && !clk->controller->rate_error &&
++	    rate == clk_hw_get_rate(hw))
++		return rate;
++	if (ret)
++		return ret;
++	ret = anyka_divider_params(*parent_rate, rate, sfc ? 256 : 4,
++				   sfc ? 100000000UL : 200000000UL, &divider,
++				   &actual);
++	if (ret)
++		clk->controller->rate_error = ret;
++	if (ret)
++		return ret;
++	return actual;
++}
++
++static int anyka_divider_set_rate(struct clk_hw *hw, unsigned long rate,
++				  unsigned long parent_rate)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long actual, flags;
++	bool sfc = clk->kind == ANYKA_CLK_KIND_SFC;
++	u32 divider;
++	int ret;
++
++	ret = anyka_rate_change_allowed(clk);
++	if (ret)
++		return ret;
++	ret = anyka_divider_params(parent_rate, rate, sfc ? 256 : 4,
++				   sfc ? 100000000UL : 200000000UL, &divider,
++				   &actual);
++	if (ret || actual != rate) {
++		clk->controller->rate_error = ret ? ret : -EINVAL;
++		return clk->controller->rate_error;
++	}
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	ret = sfc ? anyka_set_sfc_divider(clk, divider) :
++		    anyka_set_gclk_divider(clk, divider);
++	if (ret)
++		clk->controller->rate_error = ret;
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++	return ret;
++}
++
++static int anyka_pll2_determine_rate(struct clk_hw *hw,
++				     struct clk_rate_request *request)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	long rate = anyka_pll2_round_rate(hw, request->rate,
++					 &request->best_parent_rate);
++
++	if (rate < 0)
++		return rate;
++	if (rate < request->min_rate || rate > request->max_rate) {
++		if (clk->controller->initializing)
++			clk->controller->rate_error = -ERANGE;
++		return -ERANGE;
++	}
++	request->rate = rate;
++	return 0;
++}
++
++static int anyka_divider_determine_rate(struct clk_hw *hw,
++					struct clk_rate_request *request)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	long rate = anyka_divider_round_rate(hw, request->rate,
++					 &request->best_parent_rate);
++
++	if (rate < 0)
++		return rate;
++	if (rate < request->min_rate || rate > request->max_rate) {
++		if (clk->controller->initializing)
++			clk->controller->rate_error = -ERANGE;
++		return -ERANGE;
++	}
++	request->rate = rate;
++	return 0;
++}
++
++static unsigned long anyka_pll_rate_at(void __iomem *base, unsigned int offset,
++				       unsigned long osc_rate)
++{
++	u32 v = readl_relaxed(base + offset);
++	u32 nf = FIELD_GET(PLL_F_MASK, v) + 1;
++	u32 nr = FIELD_GET(PLL_R_MASK, v) + 1;
++	u32 od = FIELD_GET(PLL_OD_MASK, v) + 1;
++	u32 osc_khz = osc_rate / 1000;
++
++	/* Match the vendor decoder: calculate in kHz, then convert to Hz. */
++	return (osc_khz * nf / nr / od) * 1000;
++}
++
++static unsigned long anyka_pll_rate(void __iomem *base,
++				    unsigned long osc_rate)
++{
++	return anyka_pll_rate_at(base, ANYKA_PLL2_CTRL, osc_rate);
++}
++
++static unsigned long anyka_pll1_rate(struct anyka_clk *clk)
++{
++	return anyka_pll_rate_at(clk->base, ANYKA_PLL1_CTRL, clk->osc_rate);
++}
++
++static unsigned long anyka_recalc_rate(struct clk_hw *hw,
++				       unsigned long parent_rate)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	u32 v;
++
++	if (clk->kind == ANYKA_CLK_KIND_PLL2)
++		return anyka_pll_rate(clk->base, clk->osc_rate);
++	if (clk->kind == ANYKA_CLK_KIND_GCLK) {
++		v = readl_relaxed(clk->base + ANYKA_PLL2_CTRL);
++		return parent_rate / (2 * (FIELD_GET(GCLK_DIV_MASK, v) + 1));
++	}
++	if (clk->kind == ANYKA_CLK_KIND_PLL1 ||
++	    clk->kind == ANYKA_CLK_KIND_PLL1_DPHY)
++		return anyka_pll1_rate(clk);
++	if (clk->kind == ANYKA_CLK_KIND_PLL1_JCLK) {
++		v = readl_relaxed(clk->base + ANYKA_PLL1_CTRL);
++		return anyka_pll1_rate(clk) /
++			((v & PLL1_CPU_1X_2X_SEL) ? 2 : 1);
++	}
++	if (clk->kind == ANYKA_CLK_KIND_PLL1_DIV2)
++		return anyka_pll1_rate(clk) / 2;
++	if (clk->kind == ANYKA_CLK_KIND_SFC) {
++		v = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++		return parent_rate / (2 * (FIELD_GET(SFC_PHY_DIV_MASK, v) + 1));
++	}
++	return parent_rate;
++}
++
++static int anyka_gate_enable(struct clk_hw *hw)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long flags;
++	u32 v;
++
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	v = readl_relaxed(clk->base + ANYKA_GATE_CTRL);
++	v &= ~BIT(clk->gate_bit);
++	writel_relaxed(v, clk->base + ANYKA_GATE_CTRL);
++	readl_relaxed(clk->base + ANYKA_GATE_CTRL);
++
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++
++	return 0;
++}
++
++static void anyka_gate_disable(struct clk_hw *hw)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long flags;
++	u32 v;
++
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	v = readl_relaxed(clk->base + ANYKA_GATE_CTRL);
++	v |= BIT(clk->gate_bit);
++	writel_relaxed(v, clk->base + ANYKA_GATE_CTRL);
++	readl_relaxed(clk->base + ANYKA_GATE_CTRL);
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++}
++
++static int anyka_gate_is_enabled(struct clk_hw *hw)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++
++	return !(readl_relaxed(clk->base + ANYKA_GATE_CTRL) &
++		 BIT(clk->gate_bit));
++}
++
++static int anyka_sfc_enable(struct clk_hw *hw)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long flags;
++	u32 value;
++
++	anyka_gate_enable(hw);
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	writel_relaxed(value | SFC_PHY_ENABLE, clk->base + ANYKA_SFC_CTRL);
++	readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++	return 0;
++}
++
++static void anyka_sfc_disable(struct clk_hw *hw)
++{
++	struct anyka_clk *clk = to_anyka_clk(hw);
++	unsigned long flags;
++	u32 value;
++
++	spin_lock_irqsave(&clk->controller->lock, flags);
++	value = readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	writel_relaxed(value & ~SFC_PHY_ENABLE, clk->base + ANYKA_SFC_CTRL);
++	readl_relaxed(clk->base + ANYKA_SFC_CTRL);
++	spin_unlock_irqrestore(&clk->controller->lock, flags);
++	anyka_gate_disable(hw);
++}
++
++static const struct clk_ops anyka_pll2_ops = {
++	.recalc_rate = anyka_recalc_rate,
++	.determine_rate = anyka_pll2_determine_rate,
++	.set_rate = anyka_pll2_set_rate,
++};
++
++static const struct clk_ops anyka_sfc_ops = {
++	.enable = anyka_sfc_enable,
++	.disable = anyka_sfc_disable,
++	.is_enabled = anyka_gate_is_enabled,
++	.recalc_rate = anyka_recalc_rate,
++	.determine_rate = anyka_divider_determine_rate,
++	.set_rate = anyka_divider_set_rate,
++};
++
++static const struct clk_ops anyka_pll_ops = {
++	.recalc_rate = anyka_recalc_rate,
++};
++
++static const struct clk_ops anyka_gclk_ops = {
++	.recalc_rate = anyka_recalc_rate,
++	.determine_rate = anyka_divider_determine_rate,
++	.set_rate = anyka_divider_set_rate,
++};
++
++static const struct clk_ops anyka_gate_ops = {
++	.enable = anyka_gate_enable,
++	.disable = anyka_gate_disable,
++	.is_enabled = anyka_gate_is_enabled,
++	.recalc_rate = anyka_recalc_rate,
++};
++
++static const struct clk_ops *anyka_clk_ops(enum anyka_clk_kind kind)
++{
++	switch (kind) {
++	case ANYKA_CLK_KIND_PLL2:
++		return &anyka_pll2_ops;
++	case ANYKA_CLK_KIND_GCLK:
++		return &anyka_gclk_ops;
++	case ANYKA_CLK_KIND_GATE:
++		return &anyka_gate_ops;
++	case ANYKA_CLK_KIND_SFC:
++		return &anyka_sfc_ops;
++	case ANYKA_CLK_KIND_PLL1:
++	case ANYKA_CLK_KIND_PLL1_DPHY:
++	case ANYKA_CLK_KIND_PLL1_JCLK:
++	case ANYKA_CLK_KIND_PLL1_DIV2:
++		return &anyka_pll_ops;
++	default:
++		return NULL;
++	}
++}
++
++static struct clk_hw *anyka_register_hw(struct anyka_clk *clk,
++					const struct anyka_clk_desc *desc)
++{
++	struct clk_init_data init = {
++		.name = desc->name,
++		.ops = anyka_clk_ops(desc->kind),
++		.flags = desc->flags,
++		.parent_names = desc->parent ? &desc->parent : NULL,
++		.num_parents = desc->parent ? 1 : 0,
++	};
++	int ret;
++
++	if (!init.ops)
++		return ERR_PTR(-EINVAL);
++
++	clk->hw.init = &init;
++	ret = clk_hw_register(NULL, &clk->hw);
++	return ret ? ERR_PTR(ret) : &clk->hw;
++}
++
++static void anyka_dump_inherited_state(void __iomem *base,
++				       unsigned long osc_rate)
++{
++	static const unsigned int offsets[] = {
++		0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c,
++		0x20, 0x24, 0x28, 0x58, 0x70, 0xdc, 0x11c,
++	};
++	u32 pll1 = readl_relaxed(base + ANYKA_PLL1_CTRL);
++	u32 pll2 = readl_relaxed(base + ANYKA_PLL2_CTRL);
++	u32 pll3 = readl_relaxed(base + ANYKA_PLL3_CTRL);
++	unsigned long pll1_rate;
++	unsigned long pll2_rate;
++	unsigned long pll3_rate;
++	unsigned int i;
++
++	pll1_rate = anyka_pll_rate_at(base, ANYKA_PLL1_CTRL, osc_rate);
++	pll2_rate = anyka_pll_rate_at(base, ANYKA_PLL2_CTRL, osc_rate);
++	pll3_rate = anyka_pll_rate_at(base, ANYKA_PLL3_CTRL, osc_rate);
++
++	pr_info("Anyka inherited clock state: osc=%lu Hz\n", osc_rate);
++	for (i = 0; i < ARRAY_SIZE(offsets); i++)
++		pr_info("  sysctrl+0x%03x = 0x%08x\n", offsets[i],
++			readl_relaxed(base + offsets[i]));
++
++	pr_info("  PLL1: raw=0x%08x rate=%lu Hz CPU_SEL=%u\n",
++		pll1, pll1_rate, !!(pll1 & PLL1_CPU_1X_2X_SEL));
++	pr_info("  PLL1 outputs: DPHY=%lu JCLK/CPU=%lu DDR2=%lu HCLK=%lu DCLK=%lu Hz\n",
++		pll1_rate, pll1_rate /
++			((pll1 & PLL1_CPU_1X_2X_SEL) ? 2 : 1),
++		pll1_rate / 2, pll1_rate / 2, pll1_rate / 2);
++	pr_info("  PLL2: raw=0x%08x rate=%lu Hz GCLK_DIV=%u GCLK=%lu Hz\n",
++		pll2, pll2_rate, (unsigned int)FIELD_GET(GCLK_DIV_MASK, pll2),
++		pll2_rate / (2 * (FIELD_GET(GCLK_DIV_MASK, pll2) + 1)));
++	pr_info("  PLL3: raw=0x%08x rate=%lu Hz\n", pll3, pll3_rate);
++	pr_info("  gates=0x%08x resets=0x%08x\n",
++		readl_relaxed(base + ANYKA_GATE_CTRL),
++		readl_relaxed(base + ANYKA_RESET_CTRL));
++}
++
++int __init anyka_clk_register(struct device_node *node,
++			      const struct anyka_clk_soc_data *soc)
++{
++	struct clk_hw_onecell_data *data;
++	struct anyka_clk *clks;
++	void __iomem *base;
++	struct anyka_clk_controller *controller;
++	u32 osc_rate;
++	unsigned int i;
++	int ret;
++
++	if (!soc || !soc->clocks || !soc->name)
++		return -EINVAL;
++
++	base = of_iomap(node, 0);
++	if (!base)
++		return -ENXIO;
++	ret = of_property_read_u32(node, "clock-frequency", &osc_rate);
++	if (ret || !osc_rate) {
++		pr_err("%pOF: missing/invalid clock-frequency\n", node);
++		return ret ? ret : -EINVAL;
++	}
++	if (soc->num_clocks != ANYKA_CLK_NUM) {
++		pr_err("Anyka %s: invalid clock descriptor count %u\n",
++		       soc->name, soc->num_clocks);
++		return -EINVAL;
++	}
++	anyka_dump_inherited_state(base, osc_rate);
++	data = kzalloc(struct_size(data, hws, ANYKA_CLK_NUM), GFP_KERNEL);
++	clks = kcalloc(ANYKA_CLK_NUM, sizeof(*clks), GFP_KERNEL);
++	controller = kzalloc(sizeof(*controller), GFP_KERNEL);
++	if (!data || !clks || !controller)
++		return -ENOMEM;
++	spin_lock_init(&controller->lock);
++	data->num = ANYKA_CLK_NUM;
++
++	for (i = 0; i < ANYKA_CLK_NUM; i++) {
++		struct anyka_clk *clk = &clks[i];
++		struct anyka_clk_desc desc = soc->clocks[i];
++
++		clk->base = base;
++		clk->controller = controller;
++		clk->kind = desc.kind;
++		clk->osc_rate = osc_rate;
++		clk->gate_bit = desc.gate_bit;
++		if (!desc.name || !anyka_clk_ops(desc.kind))
++			return -EINVAL;
++		of_clk_detect_critical(node, i, &desc.flags);
++
++		data->hws[i] = anyka_register_hw(clk, &desc);
++		if (IS_ERR(data->hws[i]))
++			return PTR_ERR(data->hws[i]);
++	}
++
++	/* This call applies the provider node's assigned-clock-rates. */
++	controller->initializing = true;
++	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, data);
++	controller->initializing = false;
++	/* clk_change_rate() discards .set_rate() errors in the target CCF. */
++	if (!ret && controller->rate_error) {
++		ret = controller->rate_error;
++		of_clk_del_provider(node);
++	}
++	if (ret)
++		pr_err("Anyka %s clock provider registration failed: %d\n",
++		       soc->name, ret);
++	else {
++		pr_info("Anyka %s clocks registered, PLL2=%lu Hz, GCLK=%lu Hz\n",
++			soc->name, anyka_pll_rate(base, osc_rate),
++			clk_hw_get_rate(data->hws[ANYKA_CLK_GCLK]));
++	}
++	return ret;
++}
++
++MODULE_AUTHOR("CatPlay");
+diff --git a/drivers/clk/anyka/clk-anyka.h b/drivers/clk/anyka/clk-anyka.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/clk/anyka/clk-anyka.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __CLK_ANYKA_H
++#define __CLK_ANYKA_H
++
++#include <linux/clk-provider.h>
++#include <linux/init.h>
++#include <linux/types.h>
++
++struct device_node;
++
++#define ANYKA_CLK_PLL2 0
++#define ANYKA_CLK_GCLK 1
++#define ANYKA_CLK_GATE_BASE 2
++#define ANYKA_CLK_GATE_COUNT 24
++#define ANYKA_CLK_PLL1 26
++#define ANYKA_CLK_PLL1_DPHY 27
++#define ANYKA_CLK_PLL1_JCLK 28
++#define ANYKA_CLK_PLL1_DDR2 29
++#define ANYKA_CLK_PLL1_HCLK 30
++#define ANYKA_CLK_PLL1_DCLK 31
++#define ANYKA_CLK_NUM 32
++
++enum anyka_clk_kind {
++	ANYKA_CLK_KIND_PLL2,
++	ANYKA_CLK_KIND_GCLK,
++	ANYKA_CLK_KIND_GATE,
++	ANYKA_CLK_KIND_SFC,
++	ANYKA_CLK_KIND_PLL1,
++	ANYKA_CLK_KIND_PLL1_DPHY,
++	ANYKA_CLK_KIND_PLL1_JCLK,
++	ANYKA_CLK_KIND_PLL1_DIV2,
++};
++
++struct anyka_clk_desc {
++	const char *name;
++	const char *parent;
++	enum anyka_clk_kind kind;
++	unsigned long flags;
++	u8 gate_bit;
++};
++
++struct anyka_clk_soc_data {
++	const char *name;
++	const struct anyka_clk_desc *clocks;
++	unsigned int num_clocks;
++};
++
++int anyka_clk_register(struct device_node *node,
++		       const struct anyka_clk_soc_data *soc);
++
++#define ANYKA_CLK_OF_DECLARE(_name, _compatible, _data) \
++	static void __init _name##_clk_init(struct device_node *node) \
++	{ \
++		anyka_clk_register(node, &(_data)); \
++	} \
++	CLK_OF_DECLARE(_name, _compatible, _name##_clk_init)
++
++#endif
+diff --git a/include/dt-bindings/clock/anyka-ak3918.h b/include/dt-bindings/clock/anyka-ak3918.h
+new file mode 100644
+index 000000000..f739f08a6
+--- /dev/null
++++ b/include/dt-bindings/clock/anyka-ak3918.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __DT_BINDINGS_CLOCK_ANYKA_AK3918_H
++#define __DT_BINDINGS_CLOCK_ANYKA_AK3918_H
++
++#define AK3918_CLK_PLL2      0
++#define AK3918_CLK_GCLK      1
++#define AK3918_CLK_GATE0     2
++#define AK3918_CLK_MMC0      3
++#define AK3918_CLK_SD_ADC    4
++#define AK3918_CLK_SD_DAC    5
++#define AK3918_CLK_SPI0      6
++#define AK3918_CLK_UART0     7
++#define AK3918_CLK_ENCRYPT   8
++#define AK3918_CLK_MAC       9
++#define AK3918_CLK_USB       10
++#define AK3918_CLK_MIPI0     11
++#define AK3918_CLK_UART2     12
++#define AK3918_CLK_SPI2      13
++#define AK3918_CLK_MIPI1     14
++#define AK3918_CLK_MMC2      15
++#define AK3918_CLK_TWI1      16
++#define AK3918_CLK_TWI2      17
++#define AK3918_CLK_MMC1      18
++#define AK3918_CLK_SPI1      19
++#define AK3918_CLK_L2BUF     20
++#define AK3918_CLK_TWI0      21
++#define AK3918_CLK_FFT       22
++#define AK3918_CLK_GPIO      23
++#define AK3918_CLK_UART1     24
++#define AK3918_CLK_PDM       25
++#define AK3918_CLK_PLL1     26
++#define AK3918_CLK_DPHY      27
++#define AK3918_CLK_JCLK      28
++#define AK3918_CLK_DDR2      29
++#define AK3918_CLK_HCLK      30
++#define AK3918_CLK_DCLK      31
++#define AK3918_CLK_NUM       32
++
++#endif
+-- 
+2.55.0
+
+diff --git a/Documentation/devicetree/bindings/clock/anyka,ak3918av130-clk.yaml b/Documentation/devicetree/bindings/clock/anyka,ak3918av130-clk.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/clock/anyka,ak3918av130-clk.yaml
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/clock/anyka,ak3918av130-clk.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Anyka AK3918AV130 system clock controller
++
++maintainers: []
++
++description: |
++  SYSCTRL contains the PLL roots, peripheral dividers and gates. Clock IDs
++  are defined in dt-bindings/clock/anyka-ak3918.h. PLL1 and its CPU/DDR
++  outputs are read-only. PLL2 (up to 800 MHz), GCLK (up to 200 MHz), and
++  SPI0 may be configured by assigned-clock-rates on this provider node.
++  Assignments run before peripheral drivers probe. Shared-root runtime
++  retuning is unsupported because it requires stopping all consumers.
++
++  SPI0 is the vendor reference rate PLL2 / (2 * HS_DIV); the physical SFC
++  PHY clock is twice that rate and is limited to 200 MHz. The SFC controller
++  then applies its own baud divider. Increasing PLL2 first increases any
++  peripheral root dividers needed to keep the GCLK and SFC PHY in range.
++
++properties:
++  compatible:
++    const: anyka,ak3918av130-clk
++
++  reg:
++    maxItems: 1
++    description: SYSCTRL register window, covering at least offset 0xe0.
++
++  "#clock-cells":
++    const: 1
++
++  clock-frequency:
++    const: 24000000
++    description: Reference crystal frequency in Hz.
++
++  clocks: false
++
++  assigned-clocks:
++    minItems: 1
++    maxItems: 3
++
++  assigned-clock-rates:
++    minItems: 1
++    maxItems: 3
++
++required:
++  - compatible
++  - reg
++  - "#clock-cells"
++  - clock-frequency
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/anyka-ak3918.h>
++    clks: clock-controller@8000000 {
++        compatible = "anyka,ak3918av130-clk";
++        reg = <0x08000000 0x200>;
++        #clock-cells = <1>;
++        clock-frequency = <24000000>;
++        assigned-clocks = <&clks AK3918_CLK_PLL2>,
++                          <&clks AK3918_CLK_GCLK>,
++                          <&clks AK3918_CLK_SPI0>;
++        assigned-clock-rates = <800000000>, <200000000>, <100000000>;
++    };

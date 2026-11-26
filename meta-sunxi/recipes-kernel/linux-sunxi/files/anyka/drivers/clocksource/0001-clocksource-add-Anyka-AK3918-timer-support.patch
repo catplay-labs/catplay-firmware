@@ -1,0 +1,249 @@
+Subject: [PATCH] clocksource: add Anyka AK3918 timer support
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/clocksource/Kconfig              |   9 ++
+ drivers/clocksource/Makefile             |   1 +
+ drivers/clocksource/timer-anyka-ak3918.c | 194 +++++++++++++++++++++++
+ 3 files changed, 204 insertions(+)
+ create mode 100644 drivers/clocksource/timer-anyka-ak3918.c
+
+diff --git a/drivers/clocksource/Kconfig b/drivers/clocksource/Kconfig
+index d9c76dd44..3502996fb 100644
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -13,6 +13,15 @@ config TIMER_ACPI
+ config TIMER_PROBE
+ 	bool
+ 
++config ANYKA_AK3918_TIMER
++	bool "Anyka AK3918AV130 system timer"
++	depends on ARCH_ANYKA
++	select TIMER_OF
++	help
++	  Use timer 0 as a 12 MHz clocksource and timer 1 as the system
++	  clockevent on AK3918AV130. The early bring-up implementation uses
++	  direct MMIO and inherits the timer input clock from the bootloader.
++
+ config CLKSRC_I8253
+ 	bool
+ 
+diff --git a/drivers/clocksource/Makefile b/drivers/clocksource/Makefile
+index b46376af6..2bfb9ff14 100644
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_TIMER_OF)		+= timer-of.o
+ obj-$(CONFIG_TIMER_PROBE)	+= timer-probe.o
++obj-$(CONFIG_ANYKA_AK3918_TIMER) += timer-anyka-ak3918.o
+ obj-$(CONFIG_ATMEL_PIT)		+= timer-atmel-pit.o
+ obj-$(CONFIG_ATMEL_ST)		+= timer-atmel-st.o
+ obj-$(CONFIG_ATMEL_TCB_CLKSRC)	+= timer-atmel-tcb.o
+diff --git a/drivers/clocksource/timer-anyka-ak3918.c b/drivers/clocksource/timer-anyka-ak3918.c
+new file mode 100644
+index 000000000..5bc35397d
+--- /dev/null
++++ b/drivers/clocksource/timer-anyka-ak3918.c
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Minimal AK3918AV130 clocksource/clockevent support for early bring-up. */
++
++#include <linux/module.h>
++#include <linux/clockchips.h>
++#include <linux/clocksource.h>
++#include <linux/clk.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/sched_clock.h>
++
++#define AK3918_TIMER_STRIDE		0x1000
++
++#define AK3918_TIMER_LOAD		0x00
++#define AK3918_TIMER_VALUE		0x04
++#define AK3918_TIMER_CTRL		0x08
++#define AK3918_TIMER_INTCLR		0x0c
++#define AK3918_TIMER_INT_EN		0x10
++#define AK3918_TIMER_DIV		0x14
++#define AK3918_TIMER_INT_STATUS		0x18
++
++#define AK3918_TIMER_ENABLE		BIT(0)
++#define AK3918_TIMER_MODE_PERIODIC	BIT(1)
++#define AK3918_TIMER_MODE_ONESHOT	BIT(2)
++#define AK3918_TIMER_UPDATE_RELOAD	BIT(3)
++#define AK3918_TIMER_IRQ		BIT(0)
++
++#define AK3918_TIMER_RATE		12000000UL
++
++static void __iomem *ak3918_cs_base;
++static void __iomem *ak3918_ce_base;
++static unsigned long ak3918_timer_rate = AK3918_TIMER_RATE;
++
++static void ak3918_timer_stop(void __iomem *base)
++{
++	writel_relaxed(0, base + AK3918_TIMER_INT_EN);
++	writel_relaxed(0, base + AK3918_TIMER_CTRL);
++	writel_relaxed(AK3918_TIMER_IRQ, base + AK3918_TIMER_INTCLR);
++}
++
++static void ak3918_timer_set_div1(void __iomem *base)
++{
++	u32 value = readl_relaxed(base + AK3918_TIMER_DIV);
++
++	value &= ~0xff;
++	value |= 1;
++	writel_relaxed(value, base + AK3918_TIMER_DIV);
++}
++
++static u64 notrace ak3918_sched_clock_read(void)
++{
++	return ~readl_relaxed(ak3918_cs_base + AK3918_TIMER_VALUE);
++}
++
++static u64 ak3918_clocksource_read(struct clocksource *cs)
++{
++	return ak3918_sched_clock_read();
++}
++
++static struct clocksource ak3918_clocksource = {
++	.name = "ak3918-timer0",
++	.rating = 250,
++	.read = ak3918_clocksource_read,
++	.mask = CLOCKSOURCE_MASK(32),
++	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static int ak3918_clkevt_shutdown(struct clock_event_device *evt)
++{
++	ak3918_timer_stop(ak3918_ce_base);
++	return 0;
++}
++
++static int ak3918_clkevt_set_periodic(struct clock_event_device *evt)
++{
++	ak3918_timer_stop(ak3918_ce_base);
++	writel_relaxed(ak3918_timer_rate / HZ - 1,
++		       ak3918_ce_base + AK3918_TIMER_LOAD);
++	writel_relaxed(AK3918_TIMER_IRQ,
++		       ak3918_ce_base + AK3918_TIMER_INT_EN);
++	writel_relaxed(AK3918_TIMER_MODE_PERIODIC | AK3918_TIMER_ENABLE |
++		       AK3918_TIMER_UPDATE_RELOAD,
++		       ak3918_ce_base + AK3918_TIMER_CTRL);
++	return 0;
++}
++
++static int ak3918_clkevt_set_oneshot(struct clock_event_device *evt)
++{
++	ak3918_timer_stop(ak3918_ce_base);
++	writel_relaxed(AK3918_TIMER_IRQ,
++		       ak3918_ce_base + AK3918_TIMER_INT_EN);
++	return 0;
++}
++
++static int ak3918_clkevt_next_event(unsigned long delta,
++				    struct clock_event_device *evt)
++{
++	writel_relaxed(delta, ak3918_ce_base + AK3918_TIMER_LOAD);
++	writel_relaxed(AK3918_TIMER_IRQ,
++		       ak3918_ce_base + AK3918_TIMER_INTCLR);
++	writel_relaxed(AK3918_TIMER_IRQ,
++		       ak3918_ce_base + AK3918_TIMER_INT_EN);
++	writel_relaxed(AK3918_TIMER_MODE_ONESHOT | AK3918_TIMER_ENABLE |
++		       AK3918_TIMER_UPDATE_RELOAD,
++		       ak3918_ce_base + AK3918_TIMER_CTRL);
++	return 0;
++}
++
++static struct clock_event_device ak3918_clockevent = {
++	.name = "ak3918-timer1",
++	.rating = 250,
++	.features = CLOCK_EVT_FEAT_PERIODIC | CLOCK_EVT_FEAT_ONESHOT,
++	.set_state_shutdown = ak3918_clkevt_shutdown,
++	.set_state_periodic = ak3918_clkevt_set_periodic,
++	.set_state_oneshot = ak3918_clkevt_set_oneshot,
++	.set_next_event = ak3918_clkevt_next_event,
++	.tick_resume = ak3918_clkevt_shutdown,
++};
++
++static irqreturn_t ak3918_timer_interrupt(int irq, void *data)
++{
++	struct clock_event_device *evt = data;
++
++	if (!(readl_relaxed(ak3918_ce_base + AK3918_TIMER_INT_STATUS) &
++	      AK3918_TIMER_IRQ))
++		return IRQ_NONE;
++
++	writel_relaxed(AK3918_TIMER_IRQ,
++		       ak3918_ce_base + AK3918_TIMER_INTCLR);
++	evt->event_handler(evt);
++	return IRQ_HANDLED;
++}
++
++static int __init ak3918_timer_init(struct device_node *node)
++{
++	struct clk *clk;
++	void __iomem *base;
++	u32 rate;
++	int irq;
++	int ret;
++
++	base = of_iomap(node, 0);
++	if (!base)
++		return -ENXIO;
++
++	ak3918_cs_base = base;
++	ak3918_ce_base = base + AK3918_TIMER_STRIDE;
++	clk = of_clk_get(node, 0);
++	if (!IS_ERR(clk)) {
++		ret = clk_prepare_enable(clk);
++		if (ret)
++			return ret;
++		rate = clk_get_rate(clk);
++	} else if (!of_property_read_u32(node, "clock-frequency", &rate)) {
++		ak3918_timer_rate = rate;
++	}
++	if (!IS_ERR(clk))
++		ak3918_timer_rate = rate;
++
++	irq = irq_of_parse_and_map(node, 0);
++	if (!irq)
++		return -EINVAL;
++
++	ak3918_timer_stop(ak3918_cs_base);
++	ak3918_timer_stop(ak3918_ce_base);
++	ak3918_timer_set_div1(ak3918_cs_base);
++	ak3918_timer_set_div1(ak3918_ce_base);
++
++	writel_relaxed(U32_MAX, ak3918_cs_base + AK3918_TIMER_LOAD);
++	writel_relaxed(AK3918_TIMER_ENABLE | AK3918_TIMER_UPDATE_RELOAD,
++		       ak3918_cs_base + AK3918_TIMER_CTRL);
++
++	ret = clocksource_register_hz(&ak3918_clocksource, ak3918_timer_rate);
++	if (ret)
++		return ret;
++	sched_clock_register(ak3918_sched_clock_read, 32, ak3918_timer_rate);
++
++	ak3918_clockevent.cpumask = cpumask_of(0);
++	ak3918_clockevent.irq = irq;
++	ret = request_irq(irq, ak3918_timer_interrupt,
++			  IRQF_TIMER | IRQF_IRQPOLL,
++			  "ak3918-timer1", &ak3918_clockevent);
++	if (ret)
++		return ret;
++
++	clockevents_config_and_register(&ak3918_clockevent, ak3918_timer_rate,
++					2, U32_MAX);
++	pr_info("AK3918 timer: 12 MHz clocksource, clockevent IRQ %d\n", irq);
++	return 0;
++}
++
++TIMER_OF_DECLARE(ak3918_timer, "anyka,ak3918av130-system-timer",
++		 ak3918_timer_init);
++
++MODULE_AUTHOR("CatPlay");
+-- 
+2.55.0
+
