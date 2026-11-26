@@ -1,32 +1,36 @@
-SUMMARY = "Allwinner recovery flasher tools"
+SUMMARY = "Allwinner and Anyka recovery flasher tools"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COREBASE}/meta/files/common-licenses/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 
 inherit allarch deploy
 
-PACKAGE_ARCH = "${MACHINE_ARCH}"
-PR = "r4"
+PR = "r8"
 
 SRC_URI += " \
     file://flash.py \
     file://recov.py \
+    file://fel_client.py \
     file://uploader.py \
     file://cpbox_client.py \
     file://cpbox2fel.py \
     file://wizard.py \
     file://reboot2recovery.py \
+    file://anyka_bootrom.py \
 "
+
 
 S = "${UNPACKDIR}"
 
 C2A_FLASHER_FILES = " \
     flash.py \
     recov.py \
+    fel_client.py \
     uploader.py \
     cpbox_client.py \
     cpbox2fel.py \
     wizard.py \
     reboot2recovery.py \
+    anyka_bootrom.py \
 "
 
 do_install() {

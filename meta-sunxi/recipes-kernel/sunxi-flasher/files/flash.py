@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import time
 from pathlib import Path
@@ -77,11 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         pre_steps = [
             ["--host", args.host, "--exec-cmd", "rm -rf /tmp/backup.bin"],
             ["--host", args.host, "--exec-cmd", "carlinkit_otalib backup /tmp/backup.bin"],
-            ["--host", args.host, "--download", str(backup_path), "/tmp/backup.bin"],
+            ["--host", args.host, "--download", os.path.relpath(backup_path), "/tmp/backup.bin"],
             ["--host", args.host, "--exec-cmd", "rm -rf /tmp/backup.bin"],
         ]
     command = "ota" if args.ota is not None else "flash"
-    firmware_path = args.ota if args.ota is not None else args.fw
+    firmware_path = os.path.relpath(args.ota if args.ota is not None else args.fw)
     post_steps: list[list[str]] = [
         ["--host", args.host, "/tmp/fw.bin", firmware_path],
         ["--host", args.host, "--exec-cmd", "mount -o remount,ro /persist || exit 0"],

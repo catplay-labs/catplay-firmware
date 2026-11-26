@@ -29,23 +29,10 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import libfdt
 import usb.core
-import usb.util
-
-AW_USB_VID = 0x1F3A
-AW_USB_PID = 0xEFE8
-AW_USB_READ = 0x11
-AW_USB_WRITE = 0x12
-AW_FEL_VERSION = 0x001
-AW_FEL_1_WRITE = 0x101
-AW_FEL_1_EXEC = 0x102
-AW_FEL_1_READ = 0x103
-USB_TIMEOUT_MS = 10000
-AW_USB_MAX_BULK_SEND = 512 * 1024
-AW_USB_MAX_BULK_RECV = 512 * 1024
+from fel_client import AW_USB_VID, AW_USB_PID, USB_TIMEOUT_MS, FelBootError, SunxiFel
 
 V851_FEL_SPL_ADDR = 0x00028000
 V851_FEL_EGON_MAX_SIZE = 0x18000
@@ -86,182 +73,6 @@ UBOOT_FEL_LAYOUTS = {
                             V821_STAGING_SPL_ADDR, V821_STAGING_EGON_MAX_SIZE,
                             boot_guard=V821_RTC_BOOT_GUARD_ADDR),
 }
-
-
-class FelBootError(RuntimeError):
-    pass
-
-
-class SunxiFel:
-    def __init__(
-        self,
-        vid: int = AW_USB_VID,
-        pid: int = AW_USB_PID,
-        timeout_ms: int = USB_TIMEOUT_MS,
-    ) -> None:
-        self.vid = vid
-        self.pid = pid
-        self.timeout_ms = timeout_ms
-        self.dev: Optional[usb.core.Device] = None
-        self.ep_in = None
-        self.ep_out = None
-        self.interface = 0
-        self.scratchpad: Optional[int] = None
-
-    def open(self) -> None:
-        dev = usb.core.find(idVendor=self.vid, idProduct=self.pid)
-        if dev is None:
-            raise FelBootError(f"Allwinner FEL device {self.vid:04x}:{self.pid:04x} not found")
-
-        self.dev = dev
-        try:
-            cfg = dev.get_active_configuration()
-        except usb.core.USBError:
-            dev.set_configuration()
-            cfg = dev.get_active_configuration()
-
-        intf = cfg[(0, 0)]
-        self.interface = intf.bInterfaceNumber
-
-        try:
-            if dev.is_kernel_driver_active(self.interface):
-                dev.detach_kernel_driver(self.interface)
-        except (NotImplementedError, usb.core.USBError):
-            pass
-
-        usb.util.claim_interface(dev, self.interface)
-
-        self.ep_out = usb.util.find_descriptor(
-            intf,
-            custom_match=lambda e: (
-                usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
-                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
-            ),
-        )
-        self.ep_in = usb.util.find_descriptor(
-            intf,
-            custom_match=lambda e: (
-                usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
-                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
-            ),
-        )
-        if self.ep_out is None or self.ep_in is None:
-            self.close()
-            raise FelBootError("Failed to find FEL bulk IN/OUT endpoints")
-
-    def close(self) -> None:
-        if self.dev is None:
-            return
-        try:
-            usb.util.release_interface(self.dev, self.interface)
-        except Exception:
-            pass
-        try:
-            usb.util.dispose_resources(self.dev)
-        except Exception:
-            pass
-        self.dev = None
-        self.ep_in = None
-        self.ep_out = None
-
-    def __enter__(self) -> "SunxiFel":
-        self.open()
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def bulk_send(self, data: bytes, max_chunk: int = AW_USB_MAX_BULK_SEND) -> None:
-        assert self.ep_out is not None
-        view = memoryview(data)
-        offset = 0
-        while offset < len(data):
-            chunk = view[offset:offset + max_chunk]
-            written = self.ep_out.write(chunk, timeout=self.timeout_ms)
-            if written <= 0:
-                raise FelBootError(f"USB bulk write failed at offset 0x{offset:x}")
-            offset += written
-
-    def bulk_recv(self, length: int) -> bytes:
-        assert self.ep_in is not None
-        chunks: list[bytes] = []
-        remaining = length
-        while remaining > 0:
-            data = bytes(self.ep_in.read(min(remaining, AW_USB_MAX_BULK_RECV), timeout=self.timeout_ms))
-            if not data:
-                raise FelBootError("USB bulk read returned no data")
-            chunks.append(data)
-            remaining -= len(data)
-        return b"".join(chunks)
-
-    def send_usb_request(self, request: int, length: int) -> None:
-        packet = struct.pack(
-            "<8sIIHI10s",
-            b"AWUC\0\0\0\0",
-            length,
-            0x0C000000,
-            request,
-            length,
-            b"\0" * 10,
-        )
-        self.bulk_send(packet)
-
-    def read_usb_response(self) -> None:
-        response = self.bulk_recv(13)
-        if response[:4] != b"AWUS":
-            raise FelBootError(f"Unexpected FEL USB response: {response!r}")
-
-    def usb_write(self, data: bytes) -> None:
-        self.send_usb_request(AW_USB_WRITE, len(data))
-        self.bulk_send(data)
-        self.read_usb_response()
-
-    def usb_read(self, length: int) -> bytes:
-        self.send_usb_request(AW_USB_READ, length)
-        data = self.bulk_recv(length)
-        self.read_usb_response()
-        return data
-
-    def send_fel_request(self, request: int, addr: int, length: int) -> None:
-        self.usb_write(struct.pack("<IIII", request, addr, length, 0))
-
-    def read_fel_status(self) -> None:
-        self.usb_read(8)
-
-    def version(self) -> str:
-        self.send_fel_request(AW_FEL_VERSION, 0, 0)
-        raw = self.usb_read(32)
-        self.read_fel_status()
-        sig, soc_raw, unknown_0a, protocol, unknown_12, unknown_13, scratchpad, pad0, pad1 = struct.unpack(
-            "<8sIIHBBIII", raw
-        )
-        soc_id = (soc_raw >> 8) & 0xFFFF
-        self.scratchpad = scratchpad
-        signature = sig.rstrip(b"\0").decode("ascii", errors="replace")
-        return (
-            f"AWUSBFEX soc={soc_id:08x}({soc_id:04X}) "
-            f"{signature} ver={unknown_0a} protocol={protocol} "
-            f"scratchpad=0x{scratchpad:08x} pad=0x{pad0:08x},0x{pad1:08x}"
-        )
-
-    def write(self, addr: int, data: bytes) -> None:
-        if not data:
-            return
-        self.send_fel_request(AW_FEL_1_WRITE, addr, len(data))
-        self.usb_write(data)
-        self.read_fel_status()
-
-    def read(self, addr: int, length: int) -> bytes:
-        if length == 0:
-            return b""
-        self.send_fel_request(AW_FEL_1_READ, addr, length)
-        data = self.usb_read(length)
-        self.read_fel_status()
-        return data
-
-    def execute(self, addr: int) -> None:
-        self.send_fel_request(AW_FEL_1_EXEC, addr, 0)
-        self.read_fel_status()
 
 
 def _append_args(existing: str, extra: str) -> str:
@@ -361,27 +172,52 @@ def wait_fel(
     raise FelBootError(f"FEL did not appear within {timeout_s:.1f} s: {last_error}")
 
 
-def usb_ids() -> set[tuple[int, int]]:
-    return {(dev.idVendor, dev.idProduct) for dev in usb.core.find(find_all=True)}
+def usb_ids(
+    port: tuple[int, tuple[int, ...]] | None = None,
+) -> set[tuple[int, int]]:
+    return {
+        (dev.idVendor, dev.idProduct)
+        for dev in usb.core.find(find_all=True)
+        if port is None or (dev.bus, dev.port_numbers) == port
+    }
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Boot V821 or V851 through Allwinner FEL"
+        description="Boot recovery or staging from USB BootROM"
     )
-    p.add_argument("--platform", choices=("v821", "v851"), default="v821")
+    p.add_argument("--platform", choices=("v821", "v851", "anyka"), default="v821")
     p.add_argument("--kernel", type=Path)
     p.add_argument("--extra-bootargs", default="", help="Append kernel arguments to the RAM recovery FIT")
     p.add_argument("--fel-spl", type=Path, help="FEL eGON that initializes DRAM and returns to BootROM")
     p.add_argument("--u-boot", type=Path, help="U-Boot proper image for the selected platform")
     p.add_argument("--staging-egon", type=Path, help="Staging SPL eGON reading the flash FIT")
+    p.add_argument("--staging-spl", type=Path, help="Anyka raw SPL reading the NOR FIT")
     p.add_argument("--staging", action="store_true", help="Staged SPL reads the kernel FIT from flash")
     p.add_argument("--staging-proper", action="store_true", help="U-Boot proper reads the kernel FIT from flash")
     p.add_argument("--monitor-seconds", type=int)
+    p.add_argument("--usb-bus", type=int, help="USB bus for the Anyka BootROM and recovery gadget")
     args = p.parse_args()
     if args.staging and args.staging_proper:
         p.error("--staging and --staging-proper are mutually exclusive")
-    required = ("staging_egon",) if args.staging else ("fel_spl", "u_boot")
+    if args.platform == "anyka":
+        if args.staging_proper:
+            p.error("Anyka NOR staging uses SPL; proper is for RAM recovery")
+        required = ("staging_spl",) if args.staging else ("u_boot",)
+        if args.fel_spl or args.staging_egon:
+            p.error("Anyka uses --staging-spl or --u-boot, not Allwinner eGON")
+        if args.staging and args.u_boot:
+            p.error("Anyka staging requires --staging-spl instead of --u-boot")
+        if not args.staging and args.staging_spl:
+            p.error("--staging-spl requires --staging")
+        if args.usb_bus is not None and args.usb_bus < 1:
+            p.error("--usb-bus must be positive")
+    else:
+        if args.staging_spl:
+            p.error("--staging-spl is only supported on Anyka")
+        if args.usb_bus is not None:
+            p.error("--usb-bus is only supported on Anyka")
+        required = ("staging_egon",) if args.staging else ("fel_spl", "u_boot")
     for name in required:
         if getattr(args, name) is None:
             p.error(f"--{name.replace('_', '-')} is required for {args.platform.upper()}")
@@ -394,36 +230,42 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def monitor_usb(args: argparse.Namespace, started: float) -> int:
+def monitor_usb(
+    args: argparse.Namespace, started: float, port: tuple[int, tuple[int, ...]] | None = None,
+) -> int:
     monitor_seconds = args.monitor_seconds or 90
 
+    anyka = args.platform == "anyka"
+    bootrom_id = (0x2C91, 0x0A00) if anyka else FEL_USB_ID
+    bootrom_name = "Anyka BootROM" if anyka else "FEL"
     last = "initial"
     deadline = time.monotonic() + monitor_seconds
     # Both boot paths just executed their payload through a live FEL device.
-    fel_present = True
+    bootrom_present = True
 
     while time.monotonic() < deadline:
-        ids = usb_ids()
+        ids = usb_ids(port)
         current = ",".join(
             f"{vid:04x}:{pid:04x}" for vid, pid in sorted(ids)
-            if (vid, pid) == FEL_USB_ID or vid in (0x0525, 0x18D1, 0x1D6B)
+            if (vid, pid) == bootrom_id or vid in (0x0525, 0x18D1, 0x1D6B)
             or (vid, pid) == APPLE_GADGET_ID
         ) or "none"
-        if fel_present and FEL_USB_ID not in ids:
-            print("[*] Observed FEL USB disconnect", flush=True)
-        elif not fel_present and FEL_USB_ID in ids:
-            print("[*] Observed FEL USB reappearance after disconnect", flush=True)
-        fel_present = FEL_USB_ID in ids
+        if bootrom_present and bootrom_id not in ids:
+            print(f"[*] Observed {bootrom_name} USB disconnect", flush=True)
+        elif not bootrom_present and bootrom_id in ids:
+            print(f"[*] Observed {bootrom_name} USB reappearance after disconnect", flush=True)
+        bootrom_present = bootrom_id in ids
         if current != last:
             print(f"{time.strftime('%H:%M:%S')} USB: {current}")
             last = current
 
-        if any(vid == 0x0525 for vid, _pid in ids):
+        recovery_present = (0x0525, 0xA4A1) in ids if anyka else any(vid == 0x0525 for vid, _pid in ids)
+        if recovery_present and (not anyka or not bootrom_present):
             print("[+] USB gadget is working.")
             return 0
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        if APPLE_GADGET_ID in ids:
+        if APPLE_GADGET_ID in ids and (not anyka or not bootrom_present):
             if args.staging or args.staging_proper:
                 print("[+] Non-recovery Apple iPhone gadget is working.")
                 return 0
@@ -473,6 +315,17 @@ def clear_boot_guard(fel: SunxiFel, layout: UBootFelLayout) -> None:
         fel.close()
         raise
     print("[+] Cleared RTC boot guard for the requested RAM boot")
+
+
+def boot_anyka(args: argparse.Namespace) -> int:
+    from anyka_bootrom import UnbrickError, boot_mainline
+
+    try:
+        loader = args.staging_spl if args.staging else args.u_boot
+        port = boot_mainline(loader, args.kernel, args.usb_bus)
+    except UnbrickError as exc:
+        raise FelBootError(str(exc)) from exc
+    return monitor_usb(args, time.monotonic(), port)
 
 
 def boot_uboot(args: argparse.Namespace) -> int:
@@ -566,6 +419,8 @@ def main() -> int:
                     print(f"[+] Temporary FIT bootargs: {bootargs}", flush=True)
                 elif args.extra_bootargs:
                     raise FelBootError("--extra-bootargs requires a FIT image")
+            if args.platform == "anyka":
+                return boot_anyka(args)
             return boot_uboot(args)
 
     except usb.core.USBError as e:
