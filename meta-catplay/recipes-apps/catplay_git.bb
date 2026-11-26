@@ -27,6 +27,8 @@ RUSTFLAGS = " -C link-arg=-Wl,--gc-sections "
 RUSTFLAGS:append:armv7e = " -C relocation-model=static -C link-arg=-no-pie"
 RUSTFLAGS:append:mipsel = " -C relocation-model=static -C link-arg=-no-pie"
 RUSTFLAGS:append:riscv32 = " -C relocation-model=static -C link-arg=-no-pie"
+# ARMv5 musl cannot directly apply unaligned R_ARM_RELATIVE relocations.
+RUSTFLAGS:append:armv5 = " -C relocation-model=static -C link-arg=-no-pie"
 #RUSTFLAGS:append:mipsarch = " -C target-feature=+strict-align"
 
 # LLD leaves some MIPS non-PIE GOT call slots unresolved (for example the
