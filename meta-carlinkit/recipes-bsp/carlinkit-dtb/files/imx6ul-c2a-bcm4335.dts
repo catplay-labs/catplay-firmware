@@ -24,6 +24,7 @@
 	pinctrl-1 = <&pinctrl_usdhc1_100mhz>;
 	pinctrl-2 = <&pinctrl_usdhc1_200mhz>;
 	non-removable;
+	no-sd;
 	no-1-8-v;
 	keep-power-in-suspend;
 	wakeup-source;
