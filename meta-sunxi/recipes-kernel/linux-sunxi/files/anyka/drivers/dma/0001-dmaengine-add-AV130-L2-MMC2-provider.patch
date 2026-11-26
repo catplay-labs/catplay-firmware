@@ -1,0 +1,833 @@
+Subject: [PATCH] dmaengine: add AV130 L2 common and dedicated window transfers
+
+Upstream-Status: Inappropriate [Anyka board bring-up]
+
+diff --git a/drivers/dma/ak3918-l2.c b/drivers/dma/ak3918-l2.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/dma/ak3918-l2.c
+@@ -0,0 +1,743 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* AV130 common L2 SRAM DMA, serialized MMC2 and SFC through buffer 1.
++ * Register semantics follow SDK V1.03 ak_l2.c, not the dual-instance variant.
++ * Dedicated peripheral windows use a separate serialized fractional engine.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_dma.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include "virt-dma.h"
++
++#define L2_ADDR 0x04
++#define L2_COUNT 0x44
++#define L2_REQ 0x80
++#define L2_FRAC 0x84
++#define L2_COMMON 0x88
++#define L2_UART 0x8c
++#define L2_ASSIGN 0x90
++#define L2_IRQEN 0x9c
++#define L2_REQUEST BIT(25)
++#define L2_INTERRUPT BIT(10)
++#define L2_ENABLE (BIT(1) | BIT(17))
++#define L2_TX BIT(9)
++#define L2_CLEAR BIT(25)
++#define L2_MMC2_SHIFT 18
++
++struct ak_l2_segment {
++	dma_addr_t addr;
++	size_t len;
++};
++
++struct ak_l2_desc {
++	struct virt_dma_desc vd;
++	enum dma_transfer_direction direction;
++	unsigned int nents, index;
++	size_t offset, run, remaining, total;
++	bool window;
++	struct ak_l2_segment sg[];
++};
++
++struct ak_l2_controller;
++struct ak_l2 {
++	struct ak_l2_controller *controller;
++	unsigned int selector;
++	struct virt_dma_chan vc;
++	struct ak_l2_desc *active;
++	void __iomem *base;
++	struct clk *clk;
++	struct reset_control *rst;
++	int irq;
++	bool quiesced, stopping, allocated;
++	bool dedicated;
++	unsigned int window_offset;
++	u64 completed, bytes;
++	enum dma_transfer_direction configured;
++};
++
++struct ak_l2_controller {
++	struct dma_device dma;
++	struct ak_l2 channels[8];
++	struct ak_l2 *fraction;
++	unsigned int fraction_cursor;
++	u64 fractional_completed;
++	struct ak_l2 *owner;
++	spinlock_t lock;
++};
++
++/* Controller lease helpers */
++static bool ak_l2_claim(struct ak_l2 *l2)
++{
++	struct ak_l2_controller *ctl = l2->controller;
++	unsigned long flags;
++	bool claimed = false;
++
++	spin_lock_irqsave(&ctl->lock, flags);
++	if (!ctl->owner) {
++		WRITE_ONCE(ctl->owner, l2);
++		claimed = true;
++	}
++	spin_unlock_irqrestore(&ctl->lock, flags);
++	return claimed;
++}
++
++static void ak_l2_release(struct ak_l2 *l2)
++{
++	struct ak_l2_controller *ctl = l2->controller;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ctl->lock, flags);
++	if (ctl->owner == l2)
++		WRITE_ONCE(ctl->owner, NULL);
++	spin_unlock_irqrestore(&ctl->lock, flags);
++}
++
++/* End controller lease helpers */
++static struct ak_l2 *to_l2(struct dma_chan *chan)
++{
++	return container_of(to_virt_chan(chan), struct ak_l2, vc);
++}
++
++/* Mapping validation shared with the host-side boundary test. */
++static bool ak_l2_valid_segment(u64 addr, size_t len)
++{
++	return len && !(len & 63) && !(addr & 3) && addr <= U32_MAX &&
++	       len - 1 <= U32_MAX - addr;
++}
++
++static size_t ak_l2_run_bytes(size_t len)
++{
++	return min_t(size_t, len, 8192);
++}
++
++/* End mapping validation */
++
++/* Only used before publishing channels; never reset an active peer. */
++static void ak_l2_init_hw(struct ak_l2 *l2)
++{
++	/* Initial controller setup, before clients can allocate a channel. */
++	writel(0, l2->base + L2_IRQEN);
++	writel(1, l2->base + L2_REQ);
++	writel(BIT(29) | BIT(28), l2->base + L2_FRAC);
++	writel(0xf0ff0000, l2->base + L2_UART);
++	writel(0, l2->base + L2_COMMON);
++	writel(1U << (l2->selector * 3), l2->base + L2_ASSIGN);
++	writel(0, l2->base + 0x94);
++	readl(l2->base + L2_ASSIGN);
++}
++
++/* DMAREQ request bits are W1S strobes, not ordinary R/W state. Writing 0
++ * preserves an in-flight peer; replaying a read-back 1 can restart a peer
++ * which finished between readl() and writel(), after its mapping was freed.
++ */
++static u32 ak_l2_normal_request(u32 old, u32 request)
++{
++ return (old & ~(GENMASK(31, 16) | BIT(9))) | request;
++}
++
++static u32 ak_l2_fraction_request(u32 old, unsigned int id,
++       unsigned int slot, unsigned int bytes, bool transmit)
++{
++ unsigned int address = id < 8 ? id * 8 + slot : 0x40 + (id - 8) * 2 + slot;
++ return (old & ~GENMASK(31, 1)) | BIT(9) | (transmit ? BIT(8) : 0) |
++        (address << 1) | ((bytes - 1) << 10);
++}
++
++static void ak_l2_start_run(struct ak_l2 *l2)
++{
++ struct ak_l2_desc *d = l2->active;
++ struct ak_l2_controller *ctl = l2->controller;
++ unsigned long flags;
++ unsigned int id = l2->dedicated ? l2->selector : 1;
++ u32 request = l2->dedicated ? BIT(id + 8) : L2_REQUEST;
++ u32 interrupt = l2->dedicated ? BIT(id - 7) : L2_INTERRUPT;
++ u32 common;
++
++ d->run = ak_l2_run_bytes(d->sg[d->index].len - d->offset);
++ spin_lock_irqsave(&ctl->lock, flags);
++ if (!l2->dedicated) {
++  common = readl(l2->base + L2_COMMON) | L2_ENABLE;
++  if (d->direction == DMA_MEM_TO_DEV) common |= L2_TX;
++  else common &= ~L2_TX;
++  writel(common, l2->base + L2_COMMON);
++ }
++ writel(d->sg[d->index].addr + d->offset, l2->base + id * 4);
++ writel(d->run / 64, l2->base + 0x40 + id * 4);
++ writel(readl(l2->base + L2_IRQEN) | interrupt, l2->base + L2_IRQEN);
++ writel(ak_l2_normal_request(readl(l2->base + L2_REQ), request),
++        l2->base + L2_REQ);
++ readl(l2->base + L2_REQ);
++ spin_unlock_irqrestore(&ctl->lock, flags);
++}
++
++
++
++/* ctl->lock protects the one fractional engine, independent of normal DMA. */
++static void ak_l2_start_fraction_locked(struct ak_l2_controller *ctl)
++{
++ unsigned int i;
++ if (ctl->fraction) return;
++ for (i = 0; i < ARRAY_SIZE(ctl->channels); i++) {
++  unsigned int index = (ctl->fraction_cursor + i) % ARRAY_SIZE(ctl->channels);
++  struct ak_l2 *l2 = &ctl->channels[index];
++  struct ak_l2_desc *d = l2->active;
++  dma_addr_t address;
++  unsigned int consumed;
++  u32 value;
++  if (!l2->dedicated || l2->stopping || !d || !d->window) continue;
++  consumed = d->total - d->remaining;
++  if (d->direction == DMA_MEM_TO_DEV) consumed += l2->window_offset;
++  consumed %= 128;
++  d->run = min_t(size_t, 64 - consumed % 64,
++       d->sg[d->index].len - d->offset);
++  address = d->sg[d->index].addr + d->offset;
++  value = readl(l2->base + L2_FRAC) & ~GENMASK(31, 0);
++  value |= BIT(29) | BIT(28) | (address & GENMASK(27, 0)) |
++      ((address << 2) & GENMASK(31, 30));
++  writel(value, l2->base + L2_FRAC);
++  ctl->fraction = l2;
++  ctl->fraction_cursor = (index + 1) % ARRAY_SIZE(ctl->channels);
++  writel(readl(l2->base + L2_IRQEN) | BIT(0), l2->base + L2_IRQEN);
++  writel(ak_l2_fraction_request(readl(l2->base + L2_REQ),
++         l2->selector, consumed / 64, d->run, d->direction == DMA_MEM_TO_DEV), l2->base + L2_REQ);
++  readl(l2->base + L2_REQ);
++  return;
++ }
++}
++
++static void ak_l2_start_next(struct ak_l2 *l2)
++{
++	struct virt_dma_desc *vd;
++
++	if (l2->active || l2->stopping)
++		return;
++	vd = vchan_next_desc(&l2->vc);
++	if (!vd)
++		return;
++	list_del(&vd->node);
++	if (l2->dedicated) {
++  unsigned long flags;
++  spin_lock_irqsave(&l2->controller->lock, flags);
++  l2->active = container_of(vd, struct ak_l2_desc, vd);
++  spin_unlock_irqrestore(&l2->controller->lock, flags);
++ } else {
++  l2->active = container_of(vd, struct ak_l2_desc, vd);
++ }
++	if (l2->active->window) {
++  unsigned long flags;
++  spin_lock_irqsave(&l2->controller->lock, flags);
++  ak_l2_start_fraction_locked(l2->controller);
++  spin_unlock_irqrestore(&l2->controller->lock, flags);
++ } else {
++  if (!l2->dedicated) {
++   writel(L2_ENABLE | L2_CLEAR, l2->base + L2_COMMON);
++   readl(l2->base + L2_COMMON);
++  }
++  ak_l2_start_run(l2);
++ }
++}
++
++static irqreturn_t ak_l2_dedicated_irq(struct ak_l2_controller *ctl)
++{
++ struct ak_l2 *l2;
++ unsigned int i;
++ unsigned long flags;
++ irqreturn_t ret = IRQ_NONE;
++ for (i = 2; i < ARRAY_SIZE(ctl->channels); i++) {
++  struct ak_l2_desc *d;
++  bool fraction_done;
++  l2 = &ctl->channels[i];
++  spin_lock_irqsave(&l2->vc.lock, flags);
++  spin_lock(&ctl->lock);
++  d = l2->active;
++  fraction_done = ctl->fraction == l2 &&
++      !(readl(l2->base + L2_REQ) & BIT(9));
++  if (!d ||
++      (d->window ? !fraction_done :
++       (!(readl(l2->base + L2_IRQEN) & BIT(l2->selector - 7)) ||
++         (readl(l2->base + L2_REQ) & BIT(l2->selector + 8))))) {
++   spin_unlock(&ctl->lock);
++   spin_unlock_irqrestore(&l2->vc.lock, flags);
++   continue;
++  }
++  ret = IRQ_HANDLED;
++  writel(readl(l2->base + L2_IRQEN) &
++         ~(d->window ? BIT(0) : BIT(l2->selector - 7)), l2->base + L2_IRQEN);
++  if (d->window) { ctl->fraction = NULL; ctl->fractional_completed++; }
++  if (l2->stopping) {
++   /* A timed-out cancellation may complete later. No caller callback,
++    * but consume its IRQ and let other fractional channels make progress.
++    */
++   l2->active = NULL;
++   l2->quiesced = true;
++   ak_l2_start_fraction_locked(ctl);
++   spin_unlock(&ctl->lock);
++   vchan_terminate_vdesc(&d->vd);
++   spin_unlock_irqrestore(&l2->vc.lock, flags);
++   continue;
++  }
++  d->remaining -= d->run;
++  d->offset += d->run;
++  if (d->offset == d->sg[d->index].len) { d->index++; d->offset = 0; }
++  if (d->index == d->nents) {
++   l2->completed++; l2->bytes += d->total;
++   if (d->direction == DMA_MEM_TO_DEV)
++    l2->window_offset = (l2->window_offset + d->total) % 128;
++   l2->active = NULL;
++  }
++  ak_l2_start_fraction_locked(ctl);
++  spin_unlock(&ctl->lock);
++  if (d->index == d->nents) {
++   if (l2->stopping) vchan_terminate_vdesc(&d->vd);
++   else vchan_cookie_complete(&d->vd);
++   ak_l2_start_next(l2);
++  } else if (!d->window) ak_l2_start_run(l2);
++  spin_unlock_irqrestore(&l2->vc.lock, flags);
++ }
++ return ret;
++}
++
++static irqreturn_t ak_l2_irq(int irq, void *data)
++{
++	struct ak_l2_controller *ctl = data;
++	struct ak_l2 *l2 = READ_ONCE(ctl->owner);
++	struct ak_l2_desc *d;
++	unsigned long flags;
++	irqreturn_t ret = ak_l2_dedicated_irq(ctl);
++
++	if (!l2)
++		return ret;
++	spin_lock_irqsave(&l2->vc.lock, flags);
++	d = l2->active;
++	if (l2->stopping || !d || !(readl(l2->base + L2_IRQEN) & L2_INTERRUPT))
++		goto out;
++	if (readl(l2->base + L2_REQ) & L2_REQUEST)
++		goto out;
++	/* Completion is request-bit clear; there is no independent W1C status. */
++	spin_lock(&ctl->lock);
++ writel(readl(l2->base + L2_IRQEN) & ~L2_INTERRUPT, l2->base + L2_IRQEN);
++ readl(l2->base + L2_IRQEN);
++ spin_unlock(&ctl->lock);
++ ret = IRQ_HANDLED;
++	d->remaining -= d->run;
++	d->offset += d->run;
++	if (d->offset == d->sg[d->index].len) {
++		d->index++;
++		d->offset = 0;
++	}
++	if (d->index < d->nents) {
++		ak_l2_start_run(l2);
++		goto out;
++	}
++	l2->active = NULL;
++	vchan_cookie_complete(&d->vd);
++	ak_l2_start_next(l2);
++out:
++	spin_unlock_irqrestore(&l2->vc.lock, flags);
++	return ret;
++}
++
++static int ak_l2_quiesce_buffer(struct ak_l2 *l2)
++{
++ u32 request = l2->dedicated ? BIT(l2->selector + 8) : L2_REQUEST;
++ unsigned int limit = 2000;
++ /* Clients have already stopped their endpoint. Drain only this buffer's
++  * remaining mapped DMA, never reset another live peripheral's SRAM.
++  */
++ while (readl(l2->base + L2_REQ) & request) {
++  if (!--limit) return -ETIMEDOUT;
++  if (l2->dedicated) {
++   writel(readl(l2->base + L2_UART) | BIT(l2->selector + 8), l2->base + L2_UART);
++  } else if (l2->configured == DMA_MEM_TO_DEV) {
++   writel(readl(l2->base + L2_COMMON) | L2_CLEAR, l2->base + L2_COMMON);
++  } else {
++   u32 value = readl(l2->base + L2_UART) & ~GENMASK(7, 0);
++   writel(value | 1 | BIT(3) | (8 << 4), l2->base + L2_UART);
++   writel(value, l2->base + L2_UART);
++  }
++  udelay(1);
++ }
++ return 0;
++}
++
++static int ak_l2_terminate(struct dma_chan *chan)
++{
++ struct ak_l2 *l2 = to_l2(chan);
++ struct ak_l2_controller *ctl = l2->controller;
++ unsigned long flags;
++ int ret = 0;
++ if (!l2->dedicated && READ_ONCE(ctl->owner) != l2) return 0;
++ spin_lock_irqsave(&l2->vc.lock, flags);
++ l2->stopping = true;
++ list_splice_tail_init(&l2->vc.desc_allocated, &l2->vc.desc_terminated);
++ list_splice_tail_init(&l2->vc.desc_submitted, &l2->vc.desc_terminated);
++ list_splice_tail_init(&l2->vc.desc_issued, &l2->vc.desc_terminated);
++ spin_lock(&ctl->lock);
++ if (ctl->fraction == l2) {
++  u32 value;
++  ret = readl_poll_timeout_atomic(l2->base + L2_REQ, value,
++             !(value & BIT(9)), 1, 1000);
++  if (ret) {
++   if (l2->active) {
++    l2->active->vd.tx.callback = NULL;
++    l2->active->vd.tx.callback_result = NULL;
++    l2->active->vd.tx.callback_param = NULL;
++   }
++   /* Keep the descriptor and RAM mapping owned. The completion IRQ is
++    * still armed and will cancel this request if the hardware drains late.
++    */
++   goto out;
++  }
++  writel(readl(l2->base + L2_IRQEN) & ~BIT(0), l2->base + L2_IRQEN);
++  ctl->fraction = NULL;
++ }
++ writel(readl(l2->base + L2_IRQEN) &
++        ~(l2->dedicated ? BIT(l2->selector - 7) : L2_INTERRUPT), l2->base + L2_IRQEN);
++ ret = ak_l2_quiesce_buffer(l2);
++ if (ret) {
++  /* Common clients cannot retain request pages after completion. A wedged
++   * bus master must never outlive those pages and corrupt arbitrary RAM.
++   */
++  if (!l2->dedicated)
++   panic("AK3918 L2 common DMA did not quiesce; refusing unsafe RAM release");
++  if (l2->active) {
++   l2->active->vd.tx.callback = NULL;
++   l2->active->vd.tx.callback_result = NULL;
++   l2->active->vd.tx.callback_param = NULL;
++  }
++  goto out;
++ }
++ l2->quiesced = true; /* This channel is quiescent, not the whole L2. */
++ if (l2->active) {
++  vchan_terminate_vdesc(&l2->active->vd);
++  l2->active = NULL;
++ }
++ ak_l2_start_fraction_locked(ctl);
++out:
++ spin_unlock(&ctl->lock);
++ spin_unlock_irqrestore(&l2->vc.lock, flags);
++ return ret;
++}
++
++static void ak_l2_synchronize(struct dma_chan *chan)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++
++	synchronize_irq(l2->irq);
++	vchan_synchronize(&l2->vc);
++	/* Release only after endpoint stop (client), channel drain and callbacks.
++	 * A completed L2 descriptor alone does not mean the peripheral is finished.
++	 * The next client installs its route without resetting other endpoints.
++	 */
++	if (!l2->dedicated && l2->stopping && l2->quiesced)
++		ak_l2_release(l2);
++}
++
++static void ak_l2_issue_pending(struct dma_chan *chan)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++	unsigned long flags;
++
++	if (!l2->dedicated && READ_ONCE(l2->controller->owner) != l2)
++		return;
++	spin_lock_irqsave(&l2->vc.lock, flags);
++ if (l2->quiesced) {
++  l2->quiesced = false;
++  l2->stopping = false;
++  if (!l2->dedicated) {
++   unsigned long ctl_flags;
++   spin_lock_irqsave(&l2->controller->lock, ctl_flags);
++   writel(1U << (l2->selector * 3), l2->base + L2_ASSIGN);
++   spin_unlock_irqrestore(&l2->controller->lock, ctl_flags);
++  }
++ }
++	if (vchan_issue_pending(&l2->vc))
++		ak_l2_start_next(l2);
++	spin_unlock_irqrestore(&l2->vc.lock, flags);
++}
++
++static struct dma_async_tx_descriptor *
++ak_l2_prep(struct dma_chan *chan, struct scatterlist *sgl, unsigned int nents,
++	   enum dma_transfer_direction dir, unsigned long flags, void *context)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++	struct ak_l2_desc *d;
++	struct scatterlist *sg;
++	unsigned int i;
++
++	if (!nents || nents > 128 ||
++	    (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM) ||
++	    dir != l2->configured)
++		return NULL;
++	for_each_sg(sgl, sg, nents, i)
++		if (l2->dedicated ?
++      (!sg_dma_len(sg) || (sg_dma_address(sg) & 3) ||
++       sg_dma_address(sg) > U32_MAX ||
++       sg_dma_len(sg) - 1 > U32_MAX - sg_dma_address(sg) ||
++       (!(l2->selector & 1) && (sg_dma_len(sg) & 63))) :
++      !ak_l2_valid_segment(sg_dma_address(sg), sg_dma_len(sg)))
++			return NULL;
++	d = kzalloc(struct_size(d, sg, nents), GFP_NOWAIT);
++	if (!d)
++		return NULL;
++	/* No queuing behind another endpoint: clients fall back before command start.
++	 * Even successful completion retains the lease until terminate+synchronize.
++	 */
++	if (!l2->dedicated && !ak_l2_claim(l2)) {
++		kfree(d);
++		return NULL;
++	}
++	l2->quiesced = true;
++	d->window = l2->dedicated;
++ d->direction = dir;
++	d->nents = nents;
++	for_each_sg(sgl, sg, nents, i) {
++		d->sg[i].addr = sg_dma_address(sg);
++		d->sg[i].len = sg_dma_len(sg);
++		d->remaining += sg_dma_len(sg);
++	}
++	d->total = d->remaining;
++ if (l2->dedicated &&
++     (nents != 1 || d->remaining > 128 || !!(l2->selector & 1) != (dir == DMA_DEV_TO_MEM))) {
++  kfree(d);
++  return NULL;
++ }
++ return vchan_tx_prep(&l2->vc, &d->vd, flags);
++}
++
++static enum dma_status ak_l2_tx_status(struct dma_chan *chan,
++				       dma_cookie_t cookie,
++				       struct dma_tx_state *state)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++	unsigned long flags;
++	enum dma_status status;
++
++	spin_lock_irqsave(&l2->vc.lock, flags);
++	status = dma_cookie_status(chan, cookie, state);
++	if (state && l2->active && l2->active->vd.tx.cookie == cookie)
++		dma_set_residue(state, l2->active->remaining);
++	spin_unlock_irqrestore(&l2->vc.lock, flags);
++	return status;
++}
++
++static int ak_l2_config(struct dma_chan *chan, struct dma_slave_config *cfg)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++
++	if (cfg->direction != DMA_MEM_TO_DEV &&
++	    cfg->direction != DMA_DEV_TO_MEM)
++		return -EINVAL;
++	/* The wired peripheral selector routes this endpoint; no FIFO-address register exists. */
++	if (cfg->direction == DMA_MEM_TO_DEV &&
++	    cfg->dst_addr_width != (l2->dedicated ? DMA_SLAVE_BUSWIDTH_1_BYTE : DMA_SLAVE_BUSWIDTH_4_BYTES))
++		return -EINVAL;
++	if (cfg->direction == DMA_DEV_TO_MEM &&
++	    cfg->src_addr_width != (l2->dedicated ? DMA_SLAVE_BUSWIDTH_1_BYTE : DMA_SLAVE_BUSWIDTH_4_BYTES))
++		return -EINVAL;
++ if (l2->dedicated) {
++  unsigned long flags;
++  spin_lock_irqsave(&l2->controller->lock, flags);
++  if (l2->active) { spin_unlock_irqrestore(&l2->controller->lock, flags); return -EBUSY; }
++  writel(readl(l2->base + L2_UART) | BIT(l2->selector + 8), l2->base + L2_UART);
++  spin_unlock_irqrestore(&l2->controller->lock, flags);
++ }
++ l2->window_offset = 0;
++ l2->configured = cfg->direction;
++	return 0;
++}
++
++static int ak_l2_alloc(struct dma_chan *chan)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++
++	if (l2->dedicated) {
++  unsigned long flags;
++  spin_lock_irqsave(&l2->controller->lock, flags);
++  writel(readl(l2->base + L2_UART) | BIT(l2->selector + 8), l2->base + L2_UART);
++  spin_unlock_irqrestore(&l2->controller->lock, flags);
++ }
++ l2->allocated = true;
++	return 1; /* The shared buffer is reserved at prep, released after synchronize. */
++}
++
++static void ak_l2_free(struct dma_chan *chan)
++{
++	struct ak_l2 *l2 = to_l2(chan);
++
++	if (ak_l2_terminate(chan))
++		return;
++	ak_l2_synchronize(chan);
++	vchan_free_chan_resources(&l2->vc);
++	l2->allocated = false;
++}
++
++static void ak_l2_desc_free(struct virt_dma_desc *vd)
++{
++	kfree(container_of(vd, struct ak_l2_desc, vd));
++}
++
++static struct dma_chan *ak_l2_xlate(struct of_phandle_args *args,
++				    struct of_dma *ofdma)
++{
++	struct ak_l2_controller *ctl = ofdma->of_dma_data;
++	unsigned int i;
++
++	if (args->args_count != 1)
++		return NULL;
++	for (i = 0; i < ARRAY_SIZE(ctl->channels); i++)
++		if (args->args[0] == ctl->channels[i].selector)
++			return dma_get_slave_channel(&ctl->channels[i].vc.chan);
++	return NULL;
++}
++
++static ssize_t dma_stats_show(struct device *dev,
++       struct device_attribute *attr, char *buf)
++{
++ struct ak_l2_controller *ctl = dev_get_drvdata(dev);
++ unsigned long flags;
++ unsigned int i;
++ ssize_t len;
++ spin_lock_irqsave(&ctl->lock, flags);
++ len = sysfs_emit(buf, "fractional_completed %llu\n", ctl->fractional_completed);
++ for (i = 2; i < ARRAY_SIZE(ctl->channels); i++) {
++  struct ak_l2 *ch = &ctl->channels[i];
++  len += sysfs_emit_at(buf, len, "endpoint %u completed %llu bytes %llu\n",
++          ch->selector, ch->completed, ch->bytes);
++ }
++ spin_unlock_irqrestore(&ctl->lock, flags);
++ return len;
++}
++static DEVICE_ATTR_RO(dma_stats);
++static struct attribute *ak_l2_attrs[] = { &dev_attr_dma_stats.attr, NULL };
++static const struct attribute_group ak_l2_group = { .attrs = ak_l2_attrs };
++
++static int ak_l2_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ak_l2_controller *ctl;
++	struct ak_l2 *l2;
++	unsigned int i;
++	int ret;
++	ctl = devm_kzalloc(dev, sizeof(*ctl), GFP_KERNEL);
++	if (!ctl)
++		return -ENOMEM;
++	spin_lock_init(&ctl->lock);
++	l2 = &ctl->channels[0];
++	l2->controller = ctl;
++	l2->selector = 6;
++	l2->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(l2->base))
++		return PTR_ERR(l2->base);
++	l2->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(l2->clk))
++		return PTR_ERR(l2->clk);
++	l2->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(l2->rst))
++		return PTR_ERR(l2->rst);
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	l2->irq = platform_get_irq(pdev, 0);
++	if (l2->irq < 0)
++		return l2->irq;
++	ret = reset_control_assert(l2->rst);
++	if (ret)
++		return ret;
++	udelay(2);
++	ret = reset_control_deassert(l2->rst);
++	if (ret)
++		return ret;
++	ak_l2_init_hw(l2);
++	INIT_LIST_HEAD(&ctl->dma.channels);
++	dma_cap_set(DMA_SLAVE, ctl->dma.cap_mask);
++	ctl->dma.dev = dev;
++	ctl->dma.device_alloc_chan_resources = ak_l2_alloc;
++	ctl->dma.device_free_chan_resources = ak_l2_free;
++	ctl->dma.device_config = ak_l2_config;
++	ctl->dma.device_prep_slave_sg = ak_l2_prep;
++	ctl->dma.device_issue_pending = ak_l2_issue_pending;
++	ctl->dma.device_terminate_all = ak_l2_terminate;
++	ctl->dma.device_synchronize = ak_l2_synchronize;
++	ctl->dma.device_tx_status = ak_l2_tx_status;
++	ctl->dma.directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
++	ctl->dma.src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES) | BIT(DMA_SLAVE_BUSWIDTH_1_BYTE);
++	ctl->dma.dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES) | BIT(DMA_SLAVE_BUSWIDTH_1_BYTE);
++	ctl->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
++	for (i = 0; i < ARRAY_SIZE(ctl->channels); i++) {
++		struct ak_l2 *ch = &ctl->channels[i];
++
++		ch->controller = ctl;
++		ch->selector = i < 2 ? (i ? 0 : 6) : i + 6;
++  ch->dedicated = i >= 2;
++		ch->base = l2->base;
++		ch->rst = l2->rst;
++		ch->irq = l2->irq;
++		ch->vc.desc_free = ak_l2_desc_free;
++		vchan_init(&ch->vc, &ctl->dma);
++	}
++	ret = devm_request_irq(dev, l2->irq, ak_l2_irq, 0, dev_name(dev), ctl);
++	if (ret)
++		goto kill_tasklet;
++	ret = dma_async_device_register(&ctl->dma);
++	if (ret)
++		goto kill_tasklet;
++	ret = of_dma_controller_register(dev->of_node, ak_l2_xlate, ctl);
++	if (ret) {
++		dma_async_device_unregister(&ctl->dma);
++		goto kill_tasklet;
++	}
++	platform_set_drvdata(pdev, ctl);
++ ret = devm_device_add_group(dev, &ak_l2_group);
++ if (ret) {
++  of_dma_controller_free(dev->of_node);
++  dma_async_device_unregister(&ctl->dma);
++  goto kill_tasklet;
++ }
++	dev_info(dev, "MMC2/SFC and dedicated UART L2 DMA, IRQ%d\n",
++		 l2->irq);
++	return 0;
++kill_tasklet:
++	for (i = 0; i < ARRAY_SIZE(ctl->channels); i++) {
++		tasklet_kill(&ctl->channels[i].vc.task);
++		list_del(&ctl->channels[i].vc.chan.device_node);
++	}
++	reset_control_assert(l2->rst);
++	return ret;
++}
++
++static void ak_l2_remove(struct platform_device *pdev)
++{
++	struct ak_l2_controller *ctl = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	of_dma_controller_free(pdev->dev.of_node);
++	dma_async_device_unregister(&ctl->dma);
++	for (i = 0; i < ARRAY_SIZE(ctl->channels); i++) {
++		ak_l2_free(&ctl->channels[i].vc.chan);
++		tasklet_kill(&ctl->channels[i].vc.task);
++	}
++}
++
++static const struct of_device_id ak_l2_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-l2-dma" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ak_l2_of_match);
++static struct platform_driver ak_l2_driver = {
++	.probe = ak_l2_probe,
++	.remove = ak_l2_remove,
++	.driver = { .name = "ak3918-l2-dma", .of_match_table = ak_l2_of_match },
++};
++module_platform_driver(ak_l2_driver);
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("AK3918AV130 serialized L2 SRAM DMA for MMC2/SFC");
++MODULE_LICENSE("GPL");
+
+diff --git a/drivers/dma/Kconfig b/drivers/dma/Kconfig
+--- a/drivers/dma/Kconfig
++++ b/drivers/dma/Kconfig
+@@ -57,6 +57,16 @@
+ 	select DMA_ENGINE
+ 
+ #devices
++
++config AK3918_L2_DMA
++	tristate "Anyka AK3918AV130 L2 MMC2/SFC DMA"
++	depends on OF && ARCH_ANYKA
++	depends on COMMON_CLK && RESET_CONTROLLER
++	select DMA_ENGINE
++	select DMA_VIRTUAL_CHANNELS
++	help
++	  Serialized common-buffer DMA for MMC2 and SFC on AV130. Dedicated
++	  Dedicated UART windows and serialized fractional transfers are supported.
+ config ALTERA_MSGDMA
+ 	tristate "Altera / Intel mSGDMA Engine"
+ 	depends on HAS_IOMEM
+diff --git a/drivers/dma/Makefile b/drivers/dma/Makefile
+--- a/drivers/dma/Makefile
++++ b/drivers/dma/Makefile
+@@ -92,3 +92,5 @@
+ obj-y += stm32/
+ obj-y += ti/
+ obj-y += xilinx/
++
++obj-$(CONFIG_AK3918_L2_DMA) += ak3918-l2.o
+diff --git a/Documentation/devicetree/bindings/dma/anyka,ak3918av130-l2-dma.yaml b/Documentation/devicetree/bindings/dma/anyka,ak3918av130-l2-dma.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/dma/anyka,ak3918av130-l2-dma.yaml
+@@ -0,0 +1,28 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/dma/anyka,ak3918av130-l2-dma.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++title: Anyka AV130 L2 SRAM DMA
++maintainers: []
++description: |
++  MMC2 and SFC share common SRAM buffer1. UART ports have dedicated TX/RX
++  SRAM windows. One fractional engine is serialized independently of normal DMA.
++allOf:
++  - $ref: dma-controller.yaml#
++properties:
++  compatible:
++    const: anyka,ak3918av130-l2-dma
++  reg:
++    maxItems: 1
++  interrupts:
++    maxItems: 1
++  clocks:
++    maxItems: 1
++  resets:
++    maxItems: 1
++  "#dma-cells":
++    const: 1
++    description: Endpoint identifier from dt-bindings/dma/anyka-ak3918.h.
++required: [compatible, reg, interrupts, clocks, resets, "#dma-cells"]
++additionalProperties: false
+
+diff --git a/include/dt-bindings/dma/anyka-ak3918.h b/include/dt-bindings/dma/anyka-ak3918.h
+new file mode 100644
+--- /dev/null
++++ b/include/dt-bindings/dma/anyka-ak3918.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
++#ifndef _DT_BINDINGS_DMA_ANYKA_AK3918_H
++#define _DT_BINDINGS_DMA_ANYKA_AK3918_H
++#define AK3918_DMA_SFC       0
++#define AK3918_DMA_MMC2      6
++#define AK3918_DMA_UART0_TX  8
++#define AK3918_DMA_UART0_RX  9
++#define AK3918_DMA_UART1_TX 10
++#define AK3918_DMA_UART1_RX 11
++#define AK3918_DMA_UART2_TX 12
++#define AK3918_DMA_UART2_RX 13
++#endif

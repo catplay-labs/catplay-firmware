@@ -1,0 +1,1028 @@
+Subject: [PATCH] mmc: add Anyka AK3918 PIO host controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/mmc/host/Kconfig      |  11 +
+ drivers/mmc/host/Makefile     |   1 +
+ drivers/mmc/host/ak3918-mmc.c | 978 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 990 insertions(+)
+ create mode 100644 drivers/mmc/host/ak3918-mmc.c
+
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index 4f060d3e5..226624713 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -5,6 +5,17 @@
+ 
+ comment "MMC/SD/SDIO Host Controller Drivers"
+ 
++config MMC_ANYKA_AK3918
++	tristate "Anyka AK3918 MMC/SD/SDIO controller"
++	depends on OF
++	depends on COMMON_CLK
++	depends on RESET_CONTROLLER
++	help
++	  Support the Anyka AK3918 AV130 MMC controllers.  The AV130
++	  implementation supports the CPU FIFO and an optional exclusive
++	  L2 DMA channel. This is primarily intended for soldered SDIO
++	  devices such as the AIC8800.
++
+ config MMC_DEBUG
+ 	bool "MMC host drivers debugging"
+ 	depends on MMC != n
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index ee412e6b8..d9fe5ef61 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -4,6 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_MMC_ARMMMCI) += armmmci.o
++obj-$(CONFIG_MMC_ANYKA_AK3918) += ak3918-mmc.o
+ armmmci-y := mmci.o
+ armmmci-$(CONFIG_MMC_QCOM_DML) += mmci_qcom_dml.o
+ armmmci-$(CONFIG_MMC_STM32_SDMMC) += mmci_stm32_sdmmc.o
+diff --git a/drivers/mmc/host/ak3918-mmc.c b/drivers/mmc/host/ak3918-mmc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mmc/host/ak3918-mmc.c
+@@ -0,0 +1,978 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MMC/SDIO host driver for the Anyka AK3918AV130 MCI block.
++ *
++ * STATUS is read-to-clear. The optional exclusive L2 DMA channel handles
++ * normal block transfers; unsupported complete requests use the CPU FIFO.
++ * A single locked collector owns STATUS for the IRQ and CPU-PIO paths.
++ * Both data-end and DMA completion must precede success and buffer unmap.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/completion.h>
++#include <linux/dmaengine.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mmc/host.h>
++#include <linux/mmc/sdio.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/regulator/consumer.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
++
++#define AKMCI_SDIO_INTRCTR		0x000
++#define AKMCI_CLK			0x004
++#define AKMCI_ARGUMENT			0x008
++#define AKMCI_COMMAND			0x00c
++#define AKMCI_RESPONSE0			0x014
++#define AKMCI_RESPONSE1			0x018
++#define AKMCI_RESPONSE2			0x01c
++#define AKMCI_RESPONSE3			0x020
++#define AKMCI_DATATIMER			0x024
++#define AKMCI_DATALENGTH		0x028
++#define AKMCI_DATACTRL			0x02c
++#define AKMCI_DATACNT			0x030
++#define AKMCI_STATUS			0x034
++#define AKMCI_MASK			0x038
++#define AKMCI_DMACTRL			0x03c
++#define AKMCI_FIFO			0x040
++
++#define AKMCI_CLK_DIVL(x)		((x) & 0xff)
++#define AKMCI_CLK_DIVH(x)		(((x) & 0xff) << 8)
++#define AKMCI_CLK_ENABLE		BIT(16)
++#define AKMCI_CLK_PWRSAVE		BIT(17)
++#define AKMCI_HS_MODE			BIT(19)
++#define AKMCI_ENABLE			BIT(20)
++#define AKMCI_PWR_FIX			BIT(21)
++#define AKMCI_MULREAD_STOP_EN		BIT(23)
++#define AKMCI_DELAY_CYCLE(x)		(((x) & 0xf) << 9)
++
++#define AKMCI_CMD_ENABLE		BIT(0)
++#define AKMCI_CMD(x)			(((x) & 0x3f) << 1)
++#define AKMCI_CMD_RESPONSE		BIT(7)
++#define AKMCI_CMD_LONG_RESPONSE		BIT(8)
++#define AKMCI_CMD_NOCRC			BIT(10)
++#define AKMCI_CMD_WITH_DATA		BIT(11)
++#define AKMCI_CMD12_IOABORT		BIT(13)
++#define AKMCI_CMD_RSPWAIT		(0xffffU << 16)
++
++#define AKMCI_DATA_ENABLE		BIT(0)
++#define AKMCI_DATA_DIRECTION		BIT(1)
++#define AKMCI_DATA_BUSMODE(x)		(((x) & 3) << 3)
++#define AKMCI_DATA_ABORT_EN_MULTIBLOCK	BIT(6)
++#define AKMCI_DATA_BLOCKSIZE(x)		(((x) & 0xfff) << 16)
++
++#define AKMCI_RESP_CRCFAIL		BIT(0)
++#define AKMCI_DATA_CRCFAIL		BIT(1)
++#define AKMCI_RESP_TIMEOUT		BIT(2)
++#define AKMCI_DATA_TIMEOUT		BIT(3)
++#define AKMCI_RESP_END			BIT(4)
++#define AKMCI_CMD_SENT			BIT(5)
++#define AKMCI_DATA_END			BIT(6)
++#define AKMCI_TX_ACTIVE			BIT(10)
++#define AKMCI_RX_ACTIVE			BIT(11)
++#define AKMCI_FIFO_FULL			BIT(12)
++#define AKMCI_FIFO_EMPTY		BIT(13)
++#define AKMCI_SDIO_INT			BIT(17)
++#define AKMCI_SDIO_INT_MASK		BIT(19)
++#define AKMCI_SDIO_INT_MODE		BIT(18)
++#define AKMCI_SDIO_CMD_REARM		BIT(14)
++#define AKMCI_SDIO_INTRCTR_DISABLE	BIT(8)
++#define AKMCI_CMD_STATUS		(AKMCI_RESP_CRCFAIL | AKMCI_RESP_TIMEOUT | \
++						 AKMCI_RESP_END | AKMCI_CMD_SENT)
++#define AKMCI_DATA_STATUS		(AKMCI_DATA_END | AKMCI_DATA_CRCFAIL | \
++					 AKMCI_DATA_TIMEOUT)
++#define AKMCI_REQUEST_TIMEOUT_MS		500U
++#define AKMCI_MAX_BYTES			65535U
++#define AKMCI_MAX_BLOCKS		127U
++
++struct ak3918_mmc {
++	void __iomem *base;
++	struct clk *clk;
++	struct reset_control *rst;
++	struct mmc_host *mmc;
++	u32 input_clock;
++	u32 clock;
++	unsigned int bus_width;
++	int irq;
++	bool sdio_irq_enabled;
++	bool sdio_pending;
++	bool vqmmc_enabled;
++	int power_error;
++	spinlock_t irq_lock;
++	struct dma_chan *dma;
++	dma_addr_t fifo_phys;
++	struct completion dma_done;
++	wait_queue_head_t event_wait;
++	struct work_struct request_work;
++	struct mmc_request *mrq;
++	u32 irq_mask, command_mask, command_events, data_events;
++	bool request_active, command_active, irq_requested;
++	atomic_t dma_tx, dma_rx, dma_fallback, dma_errors;
++
++};
++
++static void ak3918_init_regs(struct ak3918_mmc *host)
++{
++	/* Initialize command and transfer latches before registering the host. */
++	writel_relaxed(0, host->base + AKMCI_ARGUMENT);
++	writel_relaxed(0, host->base + AKMCI_COMMAND);
++	writel_relaxed(0, host->base + AKMCI_DATATIMER);
++	writel_relaxed(0, host->base + AKMCI_DATALENGTH);
++	writel_relaxed(0, host->base + AKMCI_DATACTRL);
++}
++
++/* irq_lock is the sole owner of the destructive STATUS read and MASK writes.
++ * Preserve every terminal event, including DATA_END before the CMD response.
++ * FIFO flags are live levels and are returned to the CPU-PIO caller.
++ */
++static u32 ak3918_capture_status_locked(struct ak3918_mmc *host, bool *sdio)
++{
++	u32 old_mask = host->irq_mask;
++	u32 status = readl_relaxed(host->base + AKMCI_STATUS);
++
++	if (host->request_active)
++		host->data_events |= status & AKMCI_DATA_STATUS;
++	if (host->command_active) {
++		host->command_events |= status & AKMCI_CMD_STATUS;
++		if (host->command_events & host->command_mask)
++			host->irq_mask &= ~AKMCI_CMD_STATUS;
++	}
++	if (host->request_active)
++		host->irq_mask &= ~(host->data_events & AKMCI_DATA_STATUS);
++	/* STATUS is read-to-clear even while the core masks SDIO service. */
++	host->sdio_pending |= !!(status & AKMCI_SDIO_INT);
++	if (host->sdio_pending && host->sdio_irq_enabled &&
++	    (host->irq_mask & AKMCI_SDIO_INT_MASK)) {
++		host->sdio_pending = false;
++		host->irq_mask &= ~AKMCI_SDIO_INT_MASK;
++		*sdio = true;
++	}
++	if (old_mask != host->irq_mask) {
++		writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++		readl_relaxed(host->base + AKMCI_MASK);
++	}
++	return status;
++}
++
++static u32 ak3918_read_status(struct ak3918_mmc *host)
++{
++	unsigned long flags;
++	bool sdio = false;
++	u32 status;
++
++	spin_lock_irqsave(&host->irq_lock, flags);
++	status = ak3918_capture_status_locked(host, &sdio);
++	status |= host->data_events;
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	/* mmc_signal_sdio_irq calls enable_sdio_irq: never hold irq_lock here. */
++	if (sdio)
++		mmc_signal_sdio_irq(host->mmc);
++	wake_up_all(&host->event_wait);
++	return status;
++}
++
++static irqreturn_t ak3918_irq(int irq, void *data)
++{
++	struct ak3918_mmc *host = data;
++	u32 status = ak3918_read_status(host);
++
++	return status & (AKMCI_CMD_STATUS | AKMCI_DATA_STATUS | AKMCI_SDIO_INT) ?
++		IRQ_HANDLED : IRQ_NONE;
++}
++
++static void ak3918_enable_sdio_irq(struct mmc_host *mmc, int enable)
++{
++	struct ak3918_mmc *host = mmc_priv(mmc);
++	unsigned long flags;
++	bool signal = false;
++
++	spin_lock_irqsave(&host->irq_lock, flags);
++	host->sdio_irq_enabled = enable;
++	/* Keep the source masked while committing a replay to the core. */
++	host->irq_mask &= ~AKMCI_SDIO_INT_MASK;
++	if (enable) {
++		if (host->sdio_pending) {
++			host->sdio_pending = false;
++			signal = true;
++		} else {
++			u32 command, intrctr;
++
++			/* AV130 vendor enable_sdio_irq: select native DAT1 service,
++			 * then pulse COMMAND[14] without changing the command fields.
++			 * STATUS[17] is not the corresponding MASK enable bit.
++			 */
++			intrctr = readl_relaxed(host->base + AKMCI_SDIO_INTRCTR);
++			writel_relaxed(intrctr & ~AKMCI_SDIO_INTRCTR_DISABLE,
++				       host->base + AKMCI_SDIO_INTRCTR);
++			host->irq_mask &= ~AKMCI_SDIO_INT;
++			host->irq_mask |= AKMCI_SDIO_INT_MODE | AKMCI_SDIO_INT_MASK;
++			writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++			command = readl_relaxed(host->base + AKMCI_COMMAND);
++			writel_relaxed(command | AKMCI_SDIO_CMD_REARM,
++				       host->base + AKMCI_COMMAND);
++			writel_relaxed(command & ~AKMCI_SDIO_CMD_REARM,
++				       host->base + AKMCI_COMMAND);
++		}
++	}
++	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++	readl_relaxed(host->base + AKMCI_MASK);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	/* mmc_signal_sdio_irq synchronously calls enable_sdio_irq(0). */
++	if (signal)
++		mmc_signal_sdio_irq(mmc);
++}
++
++static int ak3918_wait_status(struct ak3918_mmc *host, u32 mask, u32 *status)
++{
++	unsigned long flags;
++	bool sdio = false;
++
++	wait_event_timeout(host->event_wait,
++		READ_ONCE(host->command_events) & mask,
++		msecs_to_jiffies(AKMCI_REQUEST_TIMEOUT_MS));
++	/* Serialize a final sample with a boundary IRQ before declaring timeout. */
++	spin_lock_irqsave(&host->irq_lock, flags);
++	ak3918_capture_status_locked(host, &sdio);
++	*status = host->command_events;
++	host->command_active = false;
++	host->irq_mask &= ~AKMCI_CMD_STATUS;
++	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++	readl_relaxed(host->base + AKMCI_MASK);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	if (sdio)
++		mmc_signal_sdio_irq(host->mmc);
++	return *status & mask ? 0 : -ETIMEDOUT;
++}
++
++static void ak3918_copy_fifo_to_buf(struct ak3918_mmc *host, u8 *buf,
++				    unsigned int *pos, unsigned int len)
++{
++	u32 word = readl_relaxed(host->base + AKMCI_FIFO);
++	unsigned int n = min(4U, len - *pos);
++
++	memcpy(buf + *pos, &word, n);
++	*pos += n;
++}
++
++static void ak3918_copy_buf_to_fifo(struct ak3918_mmc *host, const u8 *buf,
++				    unsigned int *pos, unsigned int len)
++{
++	u32 word = 0;
++	unsigned int n = min(4U, len - *pos);
++
++	memcpy(&word, buf + *pos, n);
++	/* Match vendor CPU PIO: use the ordered MMIO write for each FIFO word. */
++	writel(word, host->base + AKMCI_FIFO);
++	*pos += n;
++}
++
++static int ak3918_set_power(struct mmc_host *mmc, struct mmc_ios *ios)
++{
++	struct ak3918_mmc *host = mmc_priv(mmc);
++	int ret, err;
++
++	switch (ios->power_mode) {
++	case MMC_POWER_UP:
++		ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, ios->vdd);
++		if (ret)
++			return ret;
++		if (!IS_ERR(mmc->supply.vqmmc) && !host->vqmmc_enabled) {
++			ret = regulator_enable(mmc->supply.vqmmc);
++			if (ret) {
++				mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
++				return ret;
++			}
++			host->vqmmc_enabled = true;
++		}
++		return 0;
++	case MMC_POWER_OFF:
++		ret = 0;
++		if (host->vqmmc_enabled) {
++			ret = regulator_disable(mmc->supply.vqmmc);
++			if (!ret)
++				host->vqmmc_enabled = false;
++		}
++		err = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
++		return ret ? ret : err;
++	default:
++		return 0;
++	}
++}
++
++static void ak3918_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
++{
++	struct ak3918_mmc *host = mmc_priv(mmc);
++	u32 val, div, high, low, mode = 0, clock;
++
++	host->bus_width = ios->bus_width;
++	/* MMC core owns pwrseq reset timing around UP and ON. Keep the SD
++	 * clock stopped while supplies change, and never run it during UP.
++	 */
++	if (ios->power_mode != MMC_POWER_ON || !ios->clock) {
++		val = readl_relaxed(host->base + AKMCI_CLK);
++		writel_relaxed(val & ~AKMCI_CLK_ENABLE,
++			       host->base + AKMCI_CLK);
++		host->clock = 0;
++	}
++	if (ios->power_mode != MMC_POWER_ON) {
++		host->power_error = ak3918_set_power(mmc, ios);
++		if (host->power_error)
++			dev_err(mmc_dev(mmc), "power stage %u failed: %d\n",
++				ios->power_mode, host->power_error);
++	}
++	if (host->power_error || ios->power_mode != MMC_POWER_ON || !ios->clock)
++		return;
++
++	/* f_max is advisory for some SDIO callers, so clamp the actual controller
++	 * clock to the validated vendor ceiling.
++	 */
++	clock = min(ios->clock, 50000000U);
++	div = DIV_ROUND_UP(host->input_clock, clock);
++	div = max(div, 2U) - 2;
++	high = div / 2;
++	low = div - high;
++	/* Match the vendor SDIO profile: HS_MODE is clear and multi-read stop is
++	 * enabled.  With the AV130 input clock this yields CLK=0x00930101 at
++	 * 50 MHz, the value observed in the vendor ak_mci.ko.
++	 */
++	mode = AKMCI_MULREAD_STOP_EN;
++	val = AKMCI_CLK_ENABLE | AKMCI_CLK_PWRSAVE | AKMCI_ENABLE |
++		mode | AKMCI_CLK_DIVL(low) | AKMCI_CLK_DIVH(high);
++	/* Match the vendor no-op behavior for an already configured divider. */
++	if (readl_relaxed(host->base + AKMCI_CLK) != val)
++		writel_relaxed(val, host->base + AKMCI_CLK);
++	/* Keep identification clock startup identical to the known-good flow. */
++	if (clock <= 400000) {
++		writel_relaxed(val & ~AKMCI_CLK_PWRSAVE, host->base + AKMCI_CLK);
++		mdelay(1);
++		writel_relaxed(val, host->base + AKMCI_CLK);
++	}
++	host->clock = host->input_clock / (high + 1 + low + 1);
++	dev_info(mmc_dev(mmc), "AV130 PIO clock request %u Hz, actual %u Hz\n",
++		 ios->clock, host->clock);
++}
++
++static int ak3918_start_command(struct ak3918_mmc *host,
++				struct mmc_command *cmd, bool with_data)
++{
++	unsigned long flags;
++	bool sdio = false;
++	u32 command = AKMCI_CMD_ENABLE | AKMCI_CMD(cmd->opcode) |
++		AKMCI_CMD_RSPWAIT;
++	if (cmd->flags & MMC_RSP_PRESENT) {
++		command |= AKMCI_CMD_RESPONSE;
++		if (cmd->flags & MMC_RSP_136)
++			command |= AKMCI_CMD_LONG_RESPONSE;
++	}
++	/*
++	 * The AV130 command engine checks response CRC by default.  SDIO CMD5
++	 * returns R4, whose Linux response flags deliberately do not include
++	 * MMC_RSP_CRC; the vendor U-Boot driver explicitly disables CRC for this
++	 * command.  Treat it like R3 here or the card never leaves idle state.
++	 */
++	if ((cmd->flags & MMC_RSP_R3) || cmd->opcode == SD_IO_SEND_OP_COND)
++		command |= AKMCI_CMD_NOCRC;
++	/* AV130 requires the vendor IOABORT encoding for CCCR ABORT (CMD52/6). */
++	if (cmd->opcode == SD_IO_RW_DIRECT && ((cmd->arg >> 28) & 0x7) == 0 &&
++	    ((cmd->arg >> 9) & 0x1ffff) == SDIO_CCCR_ABORT)
++		command |= AKMCI_CMD12_IOABORT;
++	if (with_data)
++		command |= AKMCI_CMD_WITH_DATA;
++
++	spin_lock_irqsave(&host->irq_lock, flags);
++	/* COMMAND=0 also clears RSPWAIT and generates a late abort timeout.
++	 * Keep the proven full-command write; only retire stale software events.
++	 */
++	ak3918_capture_status_locked(host, &sdio);
++	host->command_events = 0;
++	host->command_mask = AKMCI_RESP_TIMEOUT | AKMCI_RESP_CRCFAIL |
++		(cmd->flags & MMC_RSP_PRESENT ? AKMCI_RESP_END : AKMCI_CMD_SENT);
++	host->command_active = true;
++	host->irq_mask |= host->command_mask;
++	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++	writel_relaxed(cmd->arg, host->base + AKMCI_ARGUMENT);
++	writel(command, host->base + AKMCI_COMMAND);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	if (sdio)
++		mmc_signal_sdio_irq(host->mmc);
++	return 0;
++}
++
++static int ak3918_finish_command(struct ak3918_mmc *host,
++				 struct mmc_command *cmd)
++{
++	u32 status;
++
++	if (ak3918_wait_status(host, host->command_mask, &status)) {
++		pr_err("ak3918-mmc: CMD%u timeout status=%08x\n",
++		       cmd->opcode, status);
++		return -ETIMEDOUT;
++	}
++	if (status & AKMCI_RESP_TIMEOUT)
++		pr_err("ak3918-mmc: CMD%u response timeout status=%08x\n",
++		       cmd->opcode, status);
++	if (status & AKMCI_RESP_TIMEOUT)
++		return -ETIMEDOUT;
++	if ((status & AKMCI_RESP_CRCFAIL) && (cmd->flags & MMC_RSP_CRC))
++		pr_err("ak3918-mmc: CMD%u response CRC error status=%08x\n",
++		       cmd->opcode, status);
++	if ((status & AKMCI_RESP_CRCFAIL) && (cmd->flags & MMC_RSP_CRC))
++		return -EILSEQ;
++
++	if (cmd->flags & MMC_RSP_PRESENT) {
++		cmd->resp[0] = readl_relaxed(host->base + AKMCI_RESPONSE0);
++		if (cmd->flags & MMC_RSP_136) {
++			cmd->resp[1] = readl_relaxed(host->base + AKMCI_RESPONSE1);
++			cmd->resp[2] = readl_relaxed(host->base + AKMCI_RESPONSE2);
++			cmd->resp[3] = readl_relaxed(host->base + AKMCI_RESPONSE3);
++		}
++	}
++	return 0;
++}
++
++static int ak3918_prepare_transfer(struct ak3918_mmc *host,
++				   struct mmc_data *data, bool dma)
++{
++	unsigned int len = data->blksz * data->blocks;
++	u32 ctrl;
++
++	if (!len || len > AKMCI_MAX_BYTES || data->blksz > 4095 ||
++	    data->blocks > AKMCI_MAX_BLOCKS || data->sg_len != 1)
++		return -EINVAL;
++
++	writel_relaxed(0x800000, host->base + AKMCI_DATATIMER);
++	writel_relaxed(len, host->base + AKMCI_DATALENGTH);
++	ctrl = AKMCI_DATA_ENABLE | AKMCI_DATA_BLOCKSIZE(data->blksz);
++	switch (host->bus_width) {
++	case MMC_BUS_WIDTH_4:
++		ctrl |= AKMCI_DATA_BUSMODE(1);
++		break;
++	case MMC_BUS_WIDTH_8:
++		ctrl |= AKMCI_DATA_BUSMODE(2);
++		break;
++	default:
++		ctrl |= AKMCI_DATA_BUSMODE(0);
++		break;
++	}
++	if (data->flags & MMC_DATA_READ)
++		ctrl |= AKMCI_DATA_DIRECTION;
++	if (data->blocks > 1)
++		ctrl |= AKMCI_DATA_ABORT_EN_MULTIBLOCK;
++	/* ak_mci.ko normal L2 DMA mode0: DMACTRL precedes DATACTRL. */
++	writel(dma ? 0x01010001 : 0, host->base + AKMCI_DMACTRL);
++	writel(ctrl, host->base + AKMCI_DATACTRL);
++	return 0;
++}
++
++static int ak3918_transfer(struct ak3918_mmc *host, struct mmc_data *data)
++{
++	unsigned int len = data->blksz * data->blocks;
++	unsigned int pos = 0;
++	unsigned long deadline = jiffies +
++		msecs_to_jiffies(AKMCI_REQUEST_TIMEOUT_MS);
++	u32 status = 0;
++	struct scatterlist *sg = data->sg;
++	u8 *buf = sg_virt(sg);
++	int ret = 0;
++
++	do {
++		status = ak3918_read_status(host);
++		if (status & AKMCI_DATA_TIMEOUT) {
++			pr_err("ak3918-mmc: data timeout status=%08x pos=%u/%u\n",
++			       status, pos, len);
++			ret = -ETIMEDOUT;
++			break;
++		}
++		if (status & AKMCI_DATA_CRCFAIL) {
++			pr_err("ak3918-mmc: data CRC status=%08x pos=%u/%u cnt=%08x datactrl=%08x dmactrl=%08x clk=%08x intrctr=%08x\n",
++			       status, pos, len,
++			       readl_relaxed(host->base + AKMCI_DATACNT),
++			       readl_relaxed(host->base + AKMCI_DATACTRL),
++			       readl_relaxed(host->base + AKMCI_DMACTRL),
++			       readl_relaxed(host->base + AKMCI_CLK),
++			       readl_relaxed(host->base + AKMCI_SDIO_INTRCTR));
++			ret = -EILSEQ;
++			break;
++		}
++		if (pos < len && (data->flags & MMC_DATA_READ) &&
++		    (status & AKMCI_FIFO_FULL))
++			ak3918_copy_fifo_to_buf(host, buf, &pos, len);
++		else if (pos < len && (data->flags & MMC_DATA_WRITE) &&
++			 (status & AKMCI_FIFO_EMPTY))
++			ak3918_copy_buf_to_fifo(host, buf, &pos, len);
++		/* The vendor CPU-PIO path waits for DATA_END after the final FIFO
++		 * word.  TX/RX_ACTIVE alone is not a completion indication.
++		 */
++		if (pos == len && (status & AKMCI_DATA_END))
++			break;
++		cpu_relax();
++	} while (time_before(jiffies, deadline));
++
++	if (!ret && (pos != len || !(status & AKMCI_DATA_END))) {
++		pr_err("ak3918-mmc: data timeout status=%08x pos=%u/%u cnt=%08x datactrl=%08x\n",
++		       status, pos, len,
++		       readl_relaxed(host->base + AKMCI_DATACNT),
++		       readl_relaxed(host->base + AKMCI_DATACTRL));
++		ret = -ETIMEDOUT;
++	}
++
++	/* Always quiesce the data engine.  Leaving DATACTRL enabled after an
++	 * error poisons the MMC core retry with the previous transfer state.
++	 */
++	writel(0, host->base + AKMCI_DATACTRL);
++	status = ak3918_read_status(host);
++	if (!ret && (status & AKMCI_DATA_TIMEOUT))
++		ret = -ETIMEDOUT;
++	if (!ret && (status & AKMCI_DATA_CRCFAIL))
++		ret = -EILSEQ;
++	if (ret)
++		return ret;
++	data->bytes_xfered = len;
++	return 0;
++}
++
++/* A complete request falls back before DATACTRL/CMD, never after a start. */
++static void ak3918_dma_callback(void *data)
++{
++	struct ak3918_mmc *host = data;
++
++	complete(&host->dma_done);
++	wake_up_all(&host->event_wait);
++}
++
++static bool ak3918_map_dma(struct ak3918_mmc *host, struct mmc_data *data)
++{
++	struct device *dev;
++	struct dma_slave_config cfg = { };
++	struct dma_async_tx_descriptor *desc;
++	struct scatterlist *sg;
++	enum dma_transfer_direction dir;
++	enum dma_data_direction mapdir;
++	unsigned int i, total = 0, len = data->blksz * data->blocks;
++	int nents;
++	dma_cookie_t cookie;
++
++	/* Match the vendor's normal block-DMA eligibility; byte CMD53 stays PIO. */
++	if (!host->dma || len < 512 || (len & 511))
++		return false;
++	dir = data->flags & MMC_DATA_READ ? DMA_DEV_TO_MEM : DMA_MEM_TO_DEV;
++	mapdir = data->flags & MMC_DATA_READ ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
++	cfg.direction = dir;
++	cfg.src_addr = host->fifo_phys;
++	cfg.dst_addr = host->fifo_phys;
++	cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++	cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++	cfg.src_maxburst = 16;
++	cfg.dst_maxburst = 16;
++	if (dmaengine_slave_config(host->dma, &cfg))
++		return false;
++	dev = dmaengine_get_dma_device(host->dma);
++	nents = dma_map_sg(dev, data->sg, data->sg_len, mapdir);
++	if (!nents)
++		return false;
++	for_each_sg(data->sg, sg, nents, i) {
++		u64 address = sg_dma_address(sg);
++		unsigned int size = sg_dma_len(sg);
++
++		if (!size || (size & 63) || (address & 3) ||
++		    address > U32_MAX || size - 1 > U32_MAX - address)
++			goto unmap;
++		total += size;
++	}
++	if (total != len)
++		goto unmap;
++	desc = dmaengine_prep_slave_sg(host->dma, data->sg, nents, dir,
++				       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++	if (!desc)
++		goto unmap;
++	reinit_completion(&host->dma_done);
++	desc->callback = ak3918_dma_callback;
++	desc->callback_param = host;
++	cookie = dmaengine_submit(desc);
++	if (dma_submit_error(cookie)) {
++		dmaengine_desc_free(desc);
++		if (dmaengine_terminate_sync(host->dma))
++			panic("ak3918-mmc: cannot release unsubmitted L2 lease");
++		goto unmap;
++	}
++	return true;
++unmap:
++	dma_unmap_sg(dev, data->sg, data->sg_len, mapdir);
++	return false;
++}
++
++static bool ak3918_data_ready(struct ak3918_mmc *host)
++{
++	u32 events = READ_ONCE(host->data_events);
++
++	return (events & (AKMCI_DATA_TIMEOUT | AKMCI_DATA_CRCFAIL)) ||
++		((events & AKMCI_DATA_END) && completion_done(&host->dma_done));
++}
++
++static int ak3918_dma_transfer(struct ak3918_mmc *host, struct mmc_data *data)
++{
++	u32 events;
++
++	/* Either error wakes immediately; success needs MMC and L2 completion. */
++	wait_event_timeout(host->event_wait, ak3918_data_ready(host),
++			   msecs_to_jiffies(AKMCI_REQUEST_TIMEOUT_MS));
++	ak3918_read_status(host);
++	events = READ_ONCE(host->data_events);
++	if (events & AKMCI_DATA_TIMEOUT)
++		return -ETIMEDOUT;
++	if (events & AKMCI_DATA_CRCFAIL)
++		return -EILSEQ;
++	if ((events & AKMCI_DATA_END) && completion_done(&host->dma_done))
++		return 0;
++	return -ETIMEDOUT;
++}
++
++/* Keep mapping, waits, and synchronous DMA termination in process context. */
++static void ak3918_request_work(struct work_struct *work)
++{
++	struct ak3918_mmc *host = container_of(work, struct ak3918_mmc, request_work);
++	struct mmc_host *mmc = host->mmc;
++	struct mmc_request *mrq = host->mrq;
++	struct mmc_command *cmd = mrq->cmd;
++	struct mmc_data *data = mrq->data;
++	bool dma = false, sdio = false;
++	unsigned long flags;
++	int ret = 0, stop_ret;
++
++	spin_lock_irqsave(&host->irq_lock, flags);
++	ak3918_capture_status_locked(host, &sdio);
++	host->data_events = 0;
++	host->command_events = 0;
++	host->request_active = true;
++	if (data)
++		host->irq_mask |= AKMCI_DATA_STATUS;
++	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	if (sdio)
++		mmc_signal_sdio_irq(mmc);
++	if (data) {
++		unsigned int len = data->blksz * data->blocks;
++
++		if (!len || len > AKMCI_MAX_BYTES || data->blksz > 4095 ||
++		    data->blocks > AKMCI_MAX_BLOCKS || data->sg_len != 1)
++			ret = -EINVAL;
++		if (!ret) {
++			dma = ak3918_map_dma(host, data);
++			if (!dma)
++				atomic_inc(&host->dma_fallback);
++			ret = ak3918_prepare_transfer(host, data, dma);
++		}
++	}
++	/* RX is ready before CMD; vendor TX starts only after its response. */
++	if (!ret && dma && (data->flags & MMC_DATA_READ))
++		dma_async_issue_pending(host->dma);
++	if (!ret)
++		ret = ak3918_start_command(host, cmd, !!data);
++	if (!ret)
++		ret = ak3918_finish_command(host, cmd);
++	if (!ret && dma && (data->flags & MMC_DATA_WRITE))
++		dma_async_issue_pending(host->dma);
++	if (!ret && data)
++		ret = dma ? ak3918_dma_transfer(host, data) : ak3918_transfer(host, data);
++	if (dma) {
++		/* Disable the endpoint, stop/reset the bus master, synchronize callback,
++		 * then unmap. No PIO retry can safely follow a partial DMA request.
++		 */
++		writel(0, host->base + AKMCI_DMACTRL);
++		writel(0, host->base + AKMCI_DATACTRL);
++		readl(host->base + AKMCI_DATACTRL);
++		stop_ret = dmaengine_terminate_sync(host->dma);
++		if (WARN_ON_ONCE(stop_ret)) {
++			/* A failed stop must never release DMA-visible memory. The AV130
++			 * exclusive MMIO reset cannot fail after a successful probe.
++			 */
++			panic("ak3918-mmc: L2 stop failed; refusing unsafe unmap");
++		}
++		/* Preserve a terminal error racing the completion wake and endpoint stop. */
++		ak3918_read_status(host);
++		if (!ret && (READ_ONCE(host->data_events) & AKMCI_DATA_TIMEOUT))
++			ret = -ETIMEDOUT;
++		if (!ret && (READ_ONCE(host->data_events) & AKMCI_DATA_CRCFAIL))
++			ret = -EILSEQ;
++		dma_unmap_sg(dmaengine_get_dma_device(host->dma), data->sg, data->sg_len,
++			     data->flags & MMC_DATA_READ ? DMA_FROM_DEVICE : DMA_TO_DEVICE);
++		if (!ret) {
++			data->bytes_xfered = data->blksz * data->blocks;
++			if (data->flags & MMC_DATA_READ)
++				atomic_inc(&host->dma_rx);
++			else
++				atomic_inc(&host->dma_tx);
++		} else {
++			atomic_inc(&host->dma_errors);
++			dev_err(mmc_dev(mmc), "DMA CMD%u error%d events%08x\n",
++				cmd->opcode, ret, host->data_events);
++		}
++	}
++	if (ret && data) {
++		writel(0, host->base + AKMCI_DMACTRL);
++		writel(0, host->base + AKMCI_DATACTRL);
++	}
++	if (!ret && mrq->stop) {
++		ret = ak3918_start_command(host, mrq->stop, false);
++		if (!ret)
++			ret = ak3918_finish_command(host, mrq->stop);
++	}
++	if (ret && !cmd->error)
++		cmd->error = ret;
++	if (data && ret && !data->error)
++		data->error = ret;
++	/* Quiesce before detaching event ownership or allowing the next request. */
++	writel(0, host->base + AKMCI_DMACTRL);
++	writel(0, host->base + AKMCI_DATACTRL);
++	spin_lock_irqsave(&host->irq_lock, flags);
++	host->request_active = false;
++	host->command_active = false;
++	host->irq_mask &= ~(AKMCI_CMD_STATUS | AKMCI_DATA_STATUS);
++	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
++	readl_relaxed(host->base + AKMCI_MASK);
++	sdio = false;
++	ak3918_capture_status_locked(host, &sdio);
++	host->mrq = NULL;
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	if (sdio)
++		mmc_signal_sdio_irq(mmc);
++	mmc_request_done(mmc, mrq);
++}
++
++static void ak3918_request(struct mmc_host *mmc, struct mmc_request *mrq)
++{
++	struct ak3918_mmc *host = mmc_priv(mmc);
++	unsigned long flags;
++
++	if (READ_ONCE(host->power_error)) {
++		mrq->cmd->error = host->power_error;
++		if (mrq->data)
++			mrq->data->error = host->power_error;
++		mmc_request_done(mmc, mrq);
++		return;
++	}
++
++	spin_lock_irqsave(&host->irq_lock, flags);
++	if (WARN_ON_ONCE(host->mrq)) {
++		spin_unlock_irqrestore(&host->irq_lock, flags);
++		mrq->cmd->error = -EBUSY;
++		mmc_request_done(mmc, mrq);
++		return;
++	}
++	host->mrq = mrq;
++	schedule_work(&host->request_work);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++}
++
++static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mmc_host *mmc = dev_get_drvdata(dev);
++	struct ak3918_mmc *host = mmc_priv(mmc);
++
++	return sysfs_emit(buf, "tx=%d rx=%d pio=%d errors=%d\n",
++			  atomic_read(&host->dma_tx),
++			  atomic_read(&host->dma_rx),
++			  atomic_read(&host->dma_fallback),
++			  atomic_read(&host->dma_errors));
++}
++static DEVICE_ATTR_RO(dma_stats);
++static void ak3918_release_dma(void *data)
++{
++	dma_release_channel(data);
++}
++
++static const struct mmc_host_ops ak3918_ops = {
++	.request = ak3918_request,
++	.set_ios = ak3918_set_ios,
++	.enable_sdio_irq = ak3918_enable_sdio_irq,
++};
++
++static void ak3918_disable_irq(struct ak3918_mmc *host)
++{
++	unsigned long flags;
++
++	if (!host->irq_requested)
++		return;
++	spin_lock_irqsave(&host->irq_lock, flags);
++	host->irq_mask = 0;
++	host->sdio_irq_enabled = false;
++	writel(0, host->base + AKMCI_MASK);
++	readl(host->base + AKMCI_MASK);
++	spin_unlock_irqrestore(&host->irq_lock, flags);
++	/* devm frees the IRQ later: stop handlers before the clock is gated. */
++	disable_irq(host->irq);
++}
++
++static int ak3918_probe(struct platform_device *pdev)
++{
++	struct ak3918_mmc *host;
++	struct resource *res;
++	struct mmc_host *mmc;
++	u32 max_freq = 50000000;
++	int ret;
++
++	mmc = devm_mmc_alloc_host(&pdev->dev, sizeof(*host));
++	if (!mmc)
++		return -ENOMEM;
++	host = mmc_priv(mmc);
++	host->mmc = mmc;
++	spin_lock_init(&host->irq_lock);
++	init_completion(&host->dma_done);
++	init_waitqueue_head(&host->event_wait);
++	INIT_WORK(&host->request_work, ak3918_request_work);
++	host->dma = dma_request_chan(&pdev->dev, "rx-tx");
++	if (IS_ERR(host->dma)) {
++		ret = PTR_ERR(host->dma);
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		if (ret != -ENODEV && ret != -ENOENT)
++			return ret;
++		host->dma = NULL;
++	} else {
++		ret = devm_add_action_or_reset(&pdev->dev, ak3918_release_dma, host->dma);
++		if (ret)
++			return ret;
++	}
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	host->base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(host->base))
++		return PTR_ERR(host->base);
++	host->fifo_phys = res->start + AKMCI_FIFO;
++	host->clk = devm_clk_get(&pdev->dev, "mmc2_gclk");
++	if (IS_ERR(host->clk))
++		return PTR_ERR(host->clk);
++	host->rst = devm_reset_control_get_exclusive(&pdev->dev, "mmc2");
++	if (IS_ERR(host->rst))
++		return PTR_ERR(host->rst);
++	ret = clk_prepare_enable(host->clk);
++	if (ret)
++		return ret;
++	host->input_clock = clk_get_rate(host->clk);
++	if (!host->input_clock) {
++		ret = -EINVAL;
++		goto disable_clk;
++	}
++	/*
++	 * Start the AV130 controller from a gated MCI clock before resetting
++	 * its command engine. Card rail and reset timing belong to the MMC
++	 * core's regulator and pwrseq providers, not this controller reset.
++	 */
++	clk_disable_unprepare(host->clk);
++	mdelay(1);
++	ret = clk_prepare_enable(host->clk);
++	if (ret)
++		return ret;
++	ret = reset_control_assert(host->rst);
++	if (ret)
++		goto disable_clk;
++	mdelay(1);
++	ret = reset_control_deassert(host->rst);
++	if (ret)
++		goto disable_clk;
++
++	/*
++	 * Match the AV130 vendor probe prologue (0x00b80000): these two
++	 * controller fixes are not part of the generic PL180 register model.
++	 */
++	/* Vendor-compatible baseline: eight SDIO input delay cycles. */
++	writel_relaxed(AKMCI_DELAY_CYCLE(8),
++		       host->base + AKMCI_SDIO_INTRCTR);
++	writel_relaxed(AKMCI_CLK_PWRSAVE |
++		       AKMCI_ENABLE | AKMCI_MULREAD_STOP_EN |
++		       AKMCI_CLK_DIVL(1) | AKMCI_CLK_DIVH(1),
++		       host->base + AKMCI_CLK);
++	writel(0, host->base + AKMCI_MASK);
++	ak3918_init_regs(host);
++
++	mmc->ops = &ak3918_ops;
++	mmc->f_min = 400000;
++	mmc->f_max = max_freq;
++	mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
++	mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SD_HIGHSPEED |
++		    MMC_CAP_SDIO_IRQ;
++
++	/* Let the MMC core own DT power sequencing and supply handling. */
++	ret = mmc_regulator_get_supply(mmc);
++	if (ret)
++		goto disable_clk;
++	ret = mmc_of_parse(mmc);
++	if (ret)
++		goto disable_clk;
++	mmc->f_max = min(mmc->f_max, max_freq);
++
++	mmc->max_blk_size = 4095;
++	mmc->max_blk_count = AKMCI_MAX_BLOCKS;
++	mmc->max_req_size = AKMCI_MAX_BYTES;
++	mmc->max_seg_size = AKMCI_MAX_BYTES;
++	/* CMD/DATA IRQs are mandatory, independently of optional card DAT1 IRQs. */
++	host->irq = platform_get_irq(pdev, 0);
++	if (host->irq < 0) {
++		ret = host->irq;
++		goto disable_clk;
++	}
++	ret = devm_request_irq(&pdev->dev, host->irq, ak3918_irq, 0,
++			       dev_name(&pdev->dev), host);
++	if (ret)
++		goto disable_clk;
++	host->irq_requested = true;
++
++	dev_info(&pdev->dev, "AV130 %s host, input clock %u Hz, max %u Hz\n",
++		 host->dma ? "L2 DMA/PIO" : "PIO", host->input_clock, mmc->f_max);
++	platform_set_drvdata(pdev, mmc);
++	ret = device_create_file(&pdev->dev, &dev_attr_dma_stats);
++	if (ret)
++		goto disable_clk;
++	ret = mmc_add_host(mmc);
++	if (ret)
++		goto disable_clk;
++	return 0;
++
++disable_clk:
++	ak3918_disable_irq(host);
++	device_remove_file(&pdev->dev, &dev_attr_dma_stats);
++	clk_disable_unprepare(host->clk);
++	return ret;
++}
++
++static void ak3918_remove(struct platform_device *pdev)
++{
++	struct mmc_host *mmc = platform_get_drvdata(pdev);
++	struct ak3918_mmc *host = mmc_priv(mmc);
++
++	device_remove_file(&pdev->dev, &dev_attr_dma_stats);
++	mmc_remove_host(mmc);
++	/* Cancel would strand a queued request; finish it before clock removal. */
++	flush_work(&host->request_work);
++	ak3918_disable_irq(host);
++	clk_disable_unprepare(host->clk);
++}
++
++static const struct of_device_id ak3918_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-mmc2" },
++	{ .compatible = "anyka,ak3918av130-mmc0" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_of_match);
++
++static struct platform_driver ak3918_driver = {
++	.probe = ak3918_probe,
++	.remove = ak3918_remove,
++	.driver = {
++		.name = "ak3918-mmc",
++		.of_match_table = ak3918_of_match,
++	},
++};
++module_platform_driver(ak3918_driver);
++
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 MMC/SDIO host with optional L2 DMA");
++MODULE_LICENSE("GPL");

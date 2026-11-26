@@ -8,4 +8,8 @@ SRC_URI:append = " \
     file://anyka/drivers/clocksource/0001-clocksource-add-Anyka-AK3918-timer-support.patch \
     file://anyka/drivers/pinctrl/anyka/0001-pinctrl-anyka-add-AK3918-controller.patch \
     file://anyka/drivers/i2c/busses/0001-i2c-add-Anyka-AK3918-controller.patch \
+    file://anyka/drivers/dma/0001-dmaengine-add-AV130-L2-MMC2-provider.patch \
+    file://anyka/drivers/mmc/host/0001-mmc-add-Anyka-AK3918-PIO-host-controller.patch \
+    file://anyka/drivers/spi/0001-spi-add-Anyka-SFC-controller.patch \
+    file://drivers/mtd/spi-nor/0001-mtd-spi-nor-add-ZB25VQ128.patch \
 "

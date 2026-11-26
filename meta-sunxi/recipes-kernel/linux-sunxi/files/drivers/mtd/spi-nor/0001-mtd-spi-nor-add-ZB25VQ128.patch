@@ -1,0 +1,88 @@
+Subject: [PATCH] mtd: spi-nor: add ZB25VQ128
+
+The AK3918AV130 boards use a 16 MiB ZB25VQ128 device with JEDEC ID
+5e 40 18.  Its Quad Enable bit is SR2 bit 1, matching the SR2-based
+enable sequence used by the vendor bootloader.
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+diff --git a/drivers/mtd/spi-nor/Makefile b/drivers/mtd/spi-nor/Makefile
+index f19cd51..e78b691 100644
+--- a/drivers/mtd/spi-nor/Makefile
++++ b/drivers/mtd/spi-nor/Makefile
+@@ -14,6 +14,7 @@ spi-nor-objs			+= spansion.o
+ spi-nor-objs			+= sst.o
+ spi-nor-objs			+= winbond.o
+ spi-nor-objs			+= xmc.o
++spi-nor-objs			+= zbit.o
+ spi-nor-objs			+= xtx.o
+ 
+ spi-nor-$(CONFIG_DEBUG_FS)	+= debugfs.o
+diff --git a/drivers/mtd/spi-nor/core.c b/drivers/mtd/spi-nor/core.c
+index aac80a6..30495b8 100644
+--- a/drivers/mtd/spi-nor/core.c
++++ b/drivers/mtd/spi-nor/core.c
+@@ -2019,6 +2019,7 @@ static const struct spi_nor_manufacturer *manufacturers[] = {
+ 	&spi_nor_sst,
+ 	&spi_nor_winbond,
+ 	&spi_nor_xmc,
++	&spi_nor_zbit,
+ 	&spi_nor_xtx,
+ };
+ 
+diff --git a/drivers/mtd/spi-nor/core.h b/drivers/mtd/spi-nor/core.h
+index 89452c5..c0cfd90 100644
+--- a/drivers/mtd/spi-nor/core.h
++++ b/drivers/mtd/spi-nor/core.h
+@@ -616,6 +616,7 @@ extern const struct spi_nor_manufacturer spi_nor_spansion;
+ extern const struct spi_nor_manufacturer spi_nor_sst;
+ extern const struct spi_nor_manufacturer spi_nor_winbond;
+ extern const struct spi_nor_manufacturer spi_nor_xmc;
++extern const struct spi_nor_manufacturer spi_nor_zbit;
+ extern const struct spi_nor_manufacturer spi_nor_xtx;
+ extern const struct attribute_group *spi_nor_sysfs_groups[];
+ 
+diff --git a/drivers/mtd/spi-nor/zbit.c b/drivers/mtd/spi-nor/zbit.c
+new file mode 100644
+index 0000000..e899c07
+--- /dev/null
++++ b/drivers/mtd/spi-nor/zbit.c
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Zbit / Zhaoyi SPI NOR support.
++ */
++
++#include <linux/mtd/spi-nor.h>
++
++#include "core.h"
++
++static void zbit_nor_default_init(struct spi_nor *nor)
++{
++	/* ZB25VQ128 stores QE in status register 2, bit 1. */
++	nor->params->quad_enable = spi_nor_sr2_bit1_quad_enable;
++}
++
++static const struct spi_nor_fixups zbit_nor_fixups = {
++	.default_init = zbit_nor_default_init,
++};
++
++static const struct flash_info zbit_nor_parts[] = {
++	{
++		.id = SNOR_ID(0x5e, 0x40, 0x18),
++		.name = "zb25vq128",
++		.size = SZ_16M,
++		.flags = SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB,
++		.no_sfdp_flags = SPI_NOR_SKIP_SFDP | SECT_4K |
++				 SPI_NOR_DUAL_READ |
++				 SPI_NOR_QUAD_READ,
++	},
++};
++
++const struct spi_nor_manufacturer spi_nor_zbit = {
++	.name = "zbit",
++	.parts = zbit_nor_parts,
++	.nparts = ARRAY_SIZE(zbit_nor_parts),
++	.fixups = &zbit_nor_fixups,
++};
