@@ -43,6 +43,9 @@ FILES:${PN} = "/boot/devicetree/*.dtb /boot/devicetree/*.dtbo /boot/devicetree/*
 S = "${UNPACKDIR}"
 B = "${WORKDIR}/build"
 
+# Do not install stale DTBs after removing a target from DT_FILES.
+do_compile[cleandirs] = "${B}"
+
 # Default kernel includes, these represent what are normally used for in-kernel
 # sources.
 KERNEL_INCLUDE ??= " \

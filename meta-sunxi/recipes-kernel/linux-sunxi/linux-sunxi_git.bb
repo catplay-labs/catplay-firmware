@@ -146,32 +146,12 @@ DEPENDS:append = " u-boot-tools-native"
 # Letux X1600 support follows the sunxi series; local fixes follow Letux.
 require linux-sunxi-letux.inc
 
-# Mini Ultra board configuration is owned here for the x1600 twins.
-SRC_URI:append:x1600-aic8800d80 = " \
-    file://x1600/0001-mips-ingenic-add-AX1800M-DTB-target.patch \
-    file://x1600/0002-mips-reduce-appended-DTB-padding.patch \
-    file://drivers/watchdog/0003-watchdog-ingenic-inherit-active-X1600-boot-timer.patch \
-    file://x1600-aic8800d80_defconfig \
-    file://arch/mips/boot/dts/ingenic/carlinkit-mini-ultra-nor.dts \
+# Mini Ultra machine selection for the x1600 twins.
+SRC_URI:append = " \
+    file://x1600/0001-mips-ingenic-use-external-AX1800M-DTB.patch \
 "
 
-do_patch:append:x1600-aic8800d80() {
-    install -m 0644 \
-        ${UNPACKDIR}/arch/mips/boot/dts/ingenic/carlinkit-mini-ultra-nor.dts \
-        ${S}/arch/mips/boot/dts/ingenic/carlinkit-mini-ultra-nor.dts
-}
-
-# Generate before compiling either the external or built-in board DTB.
-python do_x1600_bootargs() {
-    if "x1600-aic8800d80" not in (d.getVar("MACHINEOVERRIDES") or "").split(":"):
-        return
-    import json
-    from pathlib import Path
-    header = Path(d.getVar("S")) / "arch/mips/boot/dts/ingenic/c2a-x1600-bootargs.h"
-    header.write_text("/* Generated from machine C2A_APPEND. */\n#define C2A_BOOTARGS " +
-                      json.dumps(d.getVar("C2A_APPEND") or "") + "\n")
-}
-addtask x1600_bootargs after do_patch before do_configure
+SRC_URI:append:x1600-aic8800d80 = " file://x1600-aic8800d80_defconfig"
 
 # Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"

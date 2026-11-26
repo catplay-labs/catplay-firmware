@@ -1,0 +1,33 @@
+Subject: [PATCH] MIPS: Ingenic: require an external FDT for AX1800M
+Upstream-Status: Inappropriate [hardware-specific C2A integration]
+
+Select the X1600 SoC without adding a kernel-built board DTB. AX1800M
+boots through the UHI external-FDT ABI from the FIT image, so do not
+select Ingenic's built-in DTB fallback for this board.
+
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -128,7 +128,7 @@ config MACH_INGENIC
+ 	select GPIOLIB
+ 	select COMMON_CLK
+ 	select GENERIC_IRQ_CHIP
+-	select BUILTIN_DTB if MIPS_NO_APPENDED_DTB
++	select BUILTIN_DTB if MIPS_NO_APPENDED_DTB && !X1600_AX1800M
+ 	select USE_OF
+ 	select CPU_SUPPORTS_CPUFREQ
+ 	select MIPS_EXTERNAL_TIMER
+diff --git a/arch/mips/ingenic/Kconfig b/arch/mips/ingenic/Kconfig
+--- a/arch/mips/ingenic/Kconfig
++++ b/arch/mips/ingenic/Kconfig
+@@ -41,6 +41,10 @@ config X1000_CU1000_NEO
+ 	bool "YSH & ATIL CU1000 Module with Neo backplane"
+ 	select MACH_X1000
+ 
++config X1600_AX1800M
++	bool "Carlinkit Mini Ultra AX1800M (external FDT)"
++	select MACH_X1600
++
+ config X1830_CU1830_NEO
+ 	bool "YSH & ATIL CU1830 Module with Neo backplane"
+ 	select MACH_X1830

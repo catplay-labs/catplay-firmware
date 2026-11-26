@@ -1,7 +1,6 @@
 /dts-v1/;
 
 #include "x1600.dtsi"
-#include "c2a-x1600-bootargs.h"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
@@ -97,7 +96,7 @@
 
 	chosen {
 		stdout-path = "serial2:3000000n8";
-		bootargs = C2A_BOOTARGS;
+		bootargs = C2A_APPEND;
 	};
 
 	reserved-memory {
@@ -321,6 +320,7 @@
 	pinctrl-0 = <&msc1_4bit>;
 
 	bus-width = <4>;
+	no-sd;
 	max-frequency = <50000000>;
 	broken-cd;
 

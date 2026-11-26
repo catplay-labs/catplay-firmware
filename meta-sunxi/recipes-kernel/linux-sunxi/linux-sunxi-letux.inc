@@ -41,4 +41,5 @@ SRC_URI:append = " \
     file://letux/crypto/0037-crypto-ingenic-chain-prepared-CTR-DMA-from-IRQ.patch \
     file://letux/crypto/0038-crypto-af_alg-add-skcipher-keystream-only-operation.patch \
     file://letux/drivers/watchdog/0039-watchdog-jz4740-use-counter-clear-strobe-on-X1600.patch \
+    file://letux/drivers/watchdog/0040-watchdog-ingenic-inherit-active-X1600-boot-timer.patch \
 "
