@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+#include "ak3918av130.dtsi"
+#include <dt-bindings/dma/anyka-ak3918.h>
+
+/ {
+	model = "CatPlay AK3918AV130 with AIC8800D80";
+
+	boot-params {
+		compatible = "catplay,boot-params";
+		fel-reboot-via-softbrick;
+		mmc-async-probe = "ak3918-mmc";
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-green {
+			label = "green";
+			gpios = <&pinctrl 37 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		/* GPIO98 has not been confirmed to drive a blue LED.
+		led-blue {
+			label = "blue";
+			gpios = <&pinctrl 98 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+		*/
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x04000000>;
+	};
+
+	reg_vcc_wifi: regulator-vcc-wifi {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_wifi";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pinctrl 26 GPIO_ACTIVE_HIGH>;
+		/* Preserve the existing rail-off interval. */
+		off-on-delay-us = <100000>;
+		enable-active-high;
+	};
+
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&pinctrl 27 GPIO_ACTIVE_HIGH>;
+		post-power-on-delay-ms = <100>;
+		power-off-delay-us = <5000000>;
+	};
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		serial2 = &uart2;
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+	};
+
+	chosen {
+		stdout-path = &uart0;
+		rootdisk = <&fit_partition>;
+		bootargs = C2A_APPEND;
+	};
+};
+
+&pinctrl {
+	sfc_wp_pins: sfc-wp-pins {
+		pins = "GPIO42";
+		function = "SPI0_WP";
+	};
+	sfc_din_pins: sfc-din-pins {
+		pins = "GPIO43";
+		function = "SPI0_DIN";
+	};
+	sfc_cs_pins: sfc-cs-pins {
+		pins = "GPIO44";
+		function = "SPI0_CS";
+	};
+	sfc_hold_pins: sfc-hold-pins {
+		pins = "GPIO45";
+		function = "SPI0_HOLD";
+	};
+	sfc_clk_pins: sfc-clk-pins {
+		pins = "GPIO46";
+		function = "SPI0_CLK";
+	};
+	sfc_dout_pins: sfc-dout-pins {
+		pins = "GPIO47";
+		function = "SPI0_DOUT";
+	};
+
+	i2c0_sda_pins: i2c0-sda-pins {
+		pins = "GPIO6";
+		function = "TWI0_SDA";
+		bias-pull-up;
+	};
+
+	i2c0_scl_pins: i2c0-scl-pins {
+		pins = "GPIO7";
+		function = "TWI0_SCL";
+		bias-pull-up;
+	};
+
+	uart1_rx_pins: uart1-rx-pins {
+		pins = "GPIO49";
+		function = "UART1_RXD";
+		bias-pull-up;
+	};
+
+	uart1_tx_pins: uart1-tx-pins {
+		pins = "GPIO48";
+		function = "UART1_TXD";
+		bias-pull-up;
+	};
+
+	i2c0_gpio_sda_pins: i2c0-gpio-sda-pins {
+		pins = "GPIO6";
+		function = "GPIO6";
+		bias-pull-up;
+	};
+
+	i2c0_gpio_scl_pins: i2c0-gpio-scl-pins {
+		pins = "GPIO7";
+		function = "GPIO7";
+		bias-pull-up;
+	};
+
+	i2c2_scl_pins: i2c2-scl-pins {
+		pins = "GPIO4";
+		function = "TWI2_SCL";
+		bias-pull-up;
+	};
+
+	i2c2_sda_pins: i2c2-sda-pins {
+		pins = "GPIO5";
+		function = "TWI2_SDA";
+		bias-pull-up;
+	};
+
+	mmc2_cmd_pins: mmc2-cmd-pins {
+		pins = "GPIO58";
+		function = "SD1_CMD";
+		bias-pull-up;
+	};
+	mmc2_clk_pins: mmc2-clk-pins {
+		pins = "GPIO65";
+		function = "SD1_MCLK";
+		bias-pull-up;
+	};
+	mmc2_d0_pins: mmc2-d0-pins {
+		pins = "GPIO68";
+		function = "SD1_D0";
+		bias-pull-up;
+	};
+	mmc2_d1_pins: mmc2-d1-pins {
+		pins = "GPIO69";
+		function = "SD1_D1";
+		bias-pull-up;
+	};
+	mmc2_d2_pins: mmc2-d2-pins {
+		pins = "GPIO66";
+		function = "SD1_D2";
+		bias-pull-up;
+	};
+	mmc2_d3_pins: mmc2-d3-pins {
+		pins = "GPIO67";
+		function = "SD1_D3";
+		bias-pull-up;
+	};
+};
+
+&sfc {
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		label = "spi-nor";
+		spi-max-frequency = <100000000>;
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot0";
+				reg = <0x00000000 0x00040000>;
+			};
+
+			fit_partition: partition@40000 {
+				label = "kernel";
+				reg = <0x00040000 0x00ec0000>;
+			};
+
+			/* A zero-sized MTD means "to end"; put the retired slot
+			 * at flash end so it cannot overlap persist. */
+			partition@1000000 {
+				label = "rootfs";
+				reg = <0x01000000 0x00000000>;
+			};
+
+			partition@f00000 {
+				label = "persist";
+				reg = <0x00f00000 0x00100000>;
+			};
+		};
+	};
+};
+
+/ {
+	soc {
+		i2c_gpio0: i2c-gpio@0 {
+			compatible = "i2c-gpio";
+			gpios = <&pinctrl 6 0>, <&pinctrl 7 0>;
+			i2c-gpio,delay-us = <5>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c0_gpio_sda_pins &i2c0_gpio_scl_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+	};
+};
+
+&clks {
+	assigned-clocks = <&clks AK3918_CLK_PLL2>,
+		<&clks AK3918_CLK_GCLK>,
+		<&clks AK3918_CLK_SPI0>;
+	assigned-clock-rates = <800000000>, <200000000>, <100000000>;
+};
+
+&uart0 {
+	dmas = <&l2dma AK3918_DMA_UART0_RX>, <&l2dma AK3918_DMA_UART0_TX>;
+	dma-names = "rx", "tx";
+	current-speed = <115200>;
+	status = "okay";
+};
+
+&uart1 {
+	dmas = <&l2dma AK3918_DMA_UART1_RX>, <&l2dma AK3918_DMA_UART1_TX>;
+	dma-names = "rx", "tx";
+	current-speed = <1500000>;
+	c2a,uart_baud = <115200>;
+	anyka,no-hw-flow-control;
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_rx_pins &uart1_tx_pins>;
+	status = "okay";
+	bluetooth {
+		compatible = "aic,aic-bt";
+		max-speed = <115200>;
+	};
+};
+
+&sfc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sfc_wp_pins &sfc_din_pins &sfc_cs_pins
+		&sfc_hold_pins &sfc_clk_pins &sfc_dout_pins>;
+	spi-max-frequency = <100000000>;
+	status = "okay";
+};
+
+&usb {
+	dr_mode = "otg";
+	usb-role-switch;
+};
+
+&i2c0 {
+	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_sda_pins &i2c0_scl_pins>;
+	status = "okay";
+};
+
+&i2c1 {
+	clock-frequency = <100000>;
+	status = "disabled";
+};
+
+&i2c2 {
+	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_scl_pins &i2c2_sda_pins>;
+	status = "disabled";
+};
+
+&mmc2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mmc2_cmd_pins &mmc2_clk_pins &mmc2_d0_pins
+		&mmc2_d1_pins &mmc2_d2_pins &mmc2_d3_pins>;
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	non-removable;
+	no-sd;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	vmmc-supply = <&reg_vcc_wifi>;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	c2a,btmode_pin = <9>;
+	c2a,uart_baud = <115200>;
+	c2a,uart_flowctrl = <0>;
+	status = "okay";
+};
+
+&wdt {
+	timeout-sec = <8>;
+};
+
+&uart2 {
+	dmas = <&l2dma AK3918_DMA_UART2_RX>, <&l2dma AK3918_DMA_UART2_TX>;
+	dma-names = "rx", "tx";
+};

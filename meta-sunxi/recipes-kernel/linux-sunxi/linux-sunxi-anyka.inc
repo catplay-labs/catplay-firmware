@@ -1,4 +1,5 @@
 # AK3918AV130 platform and board support.
+FILESEXTRAPATHS:prepend:ak3918av130-aic8800d80 := "${THISDIR}/files/anyka:"
 SRC_URI:append = " \
     file://anyka/arch/arm/mach-anyka/0001-arm-anyka-add-AK3918AV130-platform-support.patch \
     file://anyka/drivers/irqchip/0001-irqchip-add-Anyka-AK3918-interrupt-controller.patch \
@@ -20,4 +21,13 @@ SRC_URI:append = " \
     file://anyka/drivers/usb/musb/0004-usb-musb-complete-host-RX-after-DMA-rejection.patch \
     file://anyka/drivers/usb/gadget/function/0001-usb-gadget-u_serial-enable-late-console-output.patch \
     file://anyka/drivers/usb/gadget/function/0002-usb-gadget-align-NCM-RX-after-headroom.patch \
+    file://anyka/arch/arm/boot/dts/anyka/ak3918av130.dtsi;subdir=. \
 "
+
+do_install_anyka_dtsi() {
+    install -Dm0644 "${UNPACKDIR}/anyka/arch/arm/boot/dts/anyka/ak3918av130.dtsi" "${S}/arch/arm/boot/dts/anyka/ak3918av130.dtsi"
+}
+addtask install_anyka_dtsi after do_kernel_checkout before do_patch
+
+# kernel-yocto consumes the machine defconfig from the unpack directory.
+SRC_URI:append:ak3918av130-aic8800d80 = " file://defconfig"

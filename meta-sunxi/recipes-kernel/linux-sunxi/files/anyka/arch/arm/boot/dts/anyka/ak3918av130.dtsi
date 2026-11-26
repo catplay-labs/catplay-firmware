@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <dt-bindings/clock/anyka-ak3918.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/reset/anyka-ak3918.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "anyka,ak3918av130";
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			compatible = "arm,arm926ej-s";
+			device_type = "cpu";
+			reg = <0>;
+			clocks = <&clks AK3918_CLK_JCLK>;
+			clock-names = "cpu";
+		};
+	};
+
+	intc: interrupt-controller@21100000 {
+		compatible = "anyka,ak3918av130-top-intc";
+		reg = <0x21100000 0x100>, <0x08000000 0x400>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		interrupt-parent = <&intc>;
+
+		wdt: watchdog@80000e4 {
+			compatible = "anyka,ak3918av130-wdt";
+			reg = <0x080000e4 0x8>;
+		};
+
+		clks: clock-controller@8000000 {
+			compatible = "anyka,ak3918av130-clk";
+			reg = <0x08000000 0x200>;
+			#clock-cells = <1>;
+			clock-frequency = <24000000>;
+		};
+
+		resets: reset-controller@8000020 {
+			compatible = "anyka,ak3918av130-reset";
+			reg = <0x08000000 0x24>;
+			#reset-cells = <1>;
+		};
+
+		pinctrl: pinctrl@8000200 {
+			compatible = "anyka,ak3918av130-pinctrl";
+			/* SYSCTRL pinmux/pull registers, followed by GPIO data/dir. */
+			reg = <0x08000000 0x400>, <0x20170000 0x1000>;
+			clocks = <&clks AK3918_CLK_GPIO>;
+			clock-names = "gpio";
+			#pinctrl-cells = <0>;
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		timer@21110000 {
+			compatible = "anyka,ak3918av130-system-timer";
+			reg = <0x21110000 0x2000>;
+			interrupts = <28 0>;
+			clock-frequency = <12000000>;
+		};
+
+		uart0: serial@20130000 {
+			compatible = "anyka,ak3918av130-uart";
+			reg = <0x20130000 0x400>;
+			interrupts = <10 0>;
+			clocks = <&clks AK3918_CLK_UART0>;
+			resets = <&resets AK3918_RESET_UART0>;
+
+			status = "disabled";
+		};
+
+		uart1: serial@20138000 {
+			compatible = "anyka,ak3918av130-uart";
+			reg = <0x20138000 0x400>;
+			interrupts = <11 0>;
+			clocks = <&clks AK3918_CLK_UART1>;
+			resets = <&resets AK3918_RESET_UART1>;
+
+			status = "disabled";
+		};
+
+		uart2: serial@201a0000 {
+			compatible = "anyka,ak3918av130-uart";
+			reg = <0x201a0000 0x400>;
+			interrupts = <24 0>;
+			clocks = <&clks AK3918_CLK_UART2>;
+			resets = <&resets AK3918_RESET_UART2>;
+			status = "disabled";
+		};
+
+		sfc: spi@20120000 {
+			compatible = "anyka,ak3918av130-sfc";
+			reg = <0x20120000 0x800>;
+			interrupts = <8 0>;
+			dmas = <&l2dma 0>;
+			dma-names = "rx-tx";
+			clocks = <&clks AK3918_CLK_SPI0>;
+			resets = <&resets AK3918_RESET_SFC>,
+				<&resets AK3918_RESET_SFC_HSCLK>;
+			reset-names = "sfc", "sfc_hsclk";
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			status = "disabled";
+		};
+
+		usb_phy: phy@8000000 {
+			compatible = "anyka,ak3918av130-usb-phy";
+			reg = <0x08000000 0x80>;
+			#phy-cells = <0>;
+			anyka,phy-tx-swing = <3>;
+			anyka,phy-odt-resistor = <2>;
+			anyka,phy-hstx-slew = <0>;
+			anyka,phy-current-gain = <3>;
+			anyka,phy-hsdsc-level = <5>;
+			anyka,phy-squelch-time = <0>;
+			anyka,phy-squelch-level = <0>;
+		};
+
+		usb: usb@20200000 {
+			compatible = "anyka,ak3918av130-musb";
+			reg = <0x20200000 0x400>;
+			interrupts = <18 0>, <19 0>;
+			interrupt-names = "mc", "dma";
+
+			phys = <&usb_phy>;
+			phy-names = "usb";
+			clocks = <&clks AK3918_CLK_USB>;
+			clock-names = "usb";
+		};
+
+		i2c0: i2c@20150000 {
+			compatible = "anyka,ak3918av130-i2c0";
+			reg = <0x20150000 0x1000>;
+			clocks = <&clks AK3918_CLK_TWI0>;
+			clock-names = "i2c";
+			interrupts = <0 6>;
+			resets = <&resets AK3918_RESET_TWI0>;
+			reset-names = "i2c";
+
+			status = "disabled";
+		};
+
+		i2c1: i2c@20190000 {
+			compatible = "anyka,ak3918av130-i2c1";
+			reg = <0x20190000 0x1000>;
+			interrupts = <1 6>;
+			clocks = <&clks AK3918_CLK_TWI1>;
+			clock-names = "i2c";
+			resets = <&resets AK3918_RESET_TWI1>;
+			reset-names = "i2c";
+
+			status = "disabled";
+		};
+
+		i2c2: i2c@201c0000 {
+			compatible = "anyka,ak3918av130-i2c2";
+			reg = <0x201c0000 0x1000>;
+			interrupts = <2 6>;
+			clocks = <&clks AK3918_CLK_TWI2>;
+			clock-names = "i2c";
+			resets = <&resets AK3918_RESET_TWI2>;
+			reset-names = "i2c";
+
+			status = "disabled";
+		};
+
+		l2dma: dma-controller@20140000 {
+			compatible = "anyka,ak3918av130-l2-dma";
+			reg = <0x20140000 0x1000>;
+			interrupts = <12 0>;
+			clocks = <&clks AK3918_CLK_L2BUF>;
+			resets = <&resets AK3918_RESET_L2>;
+			#dma-cells = <1>;
+		};
+
+		crypto@20180000 {
+			compatible = "anyka,ak3918av130-encrypt";
+			reg = <0x20180000 0xffff>;
+			interrupts = <0 2>;
+			clocks = <&clks AK3918_CLK_ENCRYPT>;
+			resets = <&resets AK3918_RESET_ENCRYPT>;
+		};
+
+		mmc2: mmc2@201b0000 {
+			dmas = <&l2dma 6>;
+			dma-names = "rx-tx";
+			compatible = "anyka,ak3918av130-mmc2";
+			reg = <0x201b0000 0x7fff>;
+			interrupts = <22 0>;
+			clocks = <&clks AK3918_CLK_MMC2>;
+			clock-names = "mmc2_gclk";
+			resets = <&resets AK3918_RESET_MMC2>;
+			reset-names = "mmc2";
+
+			status = "disabled";
+		};
+	};
+};
