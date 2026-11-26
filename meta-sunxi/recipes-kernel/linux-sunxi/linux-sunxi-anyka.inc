@@ -12,4 +12,5 @@ SRC_URI:append = " \
     file://anyka/drivers/mmc/host/0001-mmc-add-Anyka-AK3918-PIO-host-controller.patch \
     file://anyka/drivers/spi/0001-spi-add-Anyka-SFC-controller.patch \
     file://drivers/mtd/spi-nor/0001-mtd-spi-nor-add-ZB25VQ128.patch \
+    file://anyka/drivers/tty/serial/0001-serial-add-Anyka-AK3918-UART-support.patch \
 "

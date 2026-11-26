@@ -1,0 +1,903 @@
+Subject: [PATCH] serial: add Anyka AK3918 UART support
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/tty/serial/Kconfig       |  17 ++
+ drivers/tty/serial/Makefile      |   1 +
+ drivers/tty/serial/ak3918_uart.c | 469 +++++++++++++++++++++++++++++++
+ 3 files changed, 487 insertions(+)
+ create mode 100644 drivers/tty/serial/ak3918_uart.c
+
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index cf7dba473..7175dae02 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -18,6 +18,23 @@ source "drivers/tty/serial/8250/Kconfig"
+ 
+ comment "Non-8250 serial port support"
+ 
++config SERIAL_AK3918
++	tristate "Anyka AK3918 UART support"
++	depends on ARCH_ANYKA || COMPILE_TEST
++	depends on COMMON_CLK
++	select SERIAL_CORE
++	select SERIAL_EARLYCON
++	select SERIAL_CORE_CONSOLE
++	help
++	  Native FIFO UART driver for Anyka AK3918AV130, including earlycon.
++
++config SERIAL_AK3918_CONSOLE
++	bool "Support for console on Anyka AK3918 UART"
++	depends on SERIAL_AK3918=y
++	select SERIAL_CORE_CONSOLE
++	select SERIAL_EARLYCON
++	default y
++
+ config SERIAL_AMBA_PL010
+ 	tristate "ARM AMBA PL010 serial port support"
+ 	depends on ARM_AMBA || COMPILE_TEST
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index bba7b21a4..e38501b04 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -32,6 +32,7 @@ obj-$(CONFIG_SERIAL_GRLIB_GAISLER_APBUART) += apbuart.o
+ obj-$(CONFIG_SERIAL_AR933X)		+= ar933x_uart.o
+ obj-$(CONFIG_SERIAL_ARC)		+= arc_uart.o
+ obj-$(CONFIG_SERIAL_ATMEL)		+= atmel_serial.o
++obj-$(CONFIG_SERIAL_AK3918)		+= ak3918_uart.o
+ obj-$(CONFIG_SERIAL_BCM63XX)		+= bcm63xx_uart.o
+ obj-$(CONFIG_SERIAL_CLPS711X)		+= clps711x.o
+ obj-$(CONFIG_SERIAL_CPM)		+= cpm_uart.o
+diff --git a/drivers/tty/serial/ak3918_uart.c b/drivers/tty/serial/ak3918_uart.c
+new file mode 100644
+index 000000000..ed72b1628
+--- /dev/null
++++ b/drivers/tty/serial/ak3918_uart.c
+@@ -0,0 +1,846 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Anyka AK3918AV130 native FIFO UART. */
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/dmaengine.h>
++#include <linux/dma-mapping.h>
++#include <linux/console.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/serial_core.h>
++#include <linux/tty_flip.h>
++
++#define CFG 0x00
++#define RX_TH 0x04
++#define TX_TH 0x08
++#define DATA 0x0c
++#define BAUD 0x14
++#define STAT 0x18
++#define ALT 0x1c
++#define INT 0x20
++#define FLOW 0x2c
++#define TIMEOUT 0x30
++#define FIFO 0x38
++#define UART_EN (BIT(27) | BIT(26) | BIT(25))
++#define RX_CLR BIT(28)
++#define RX_TH_EN BIT(31)
++#define RX_TIMEOUT_EN BIT(31)
++#define ST_TX_FULL BIT(2)
++#define ST_TX_EMPTY BIT(1)
++#define ST_TX_END BIT(17)
++#define ST_CTS_CHANGE BIT(18)
++#define ST_RX_ERROR GENMASK(16, 9)
++#define ST_RX_TH BIT(8)
++#define ST_RX_TIMEOUT BIT(10)
++#define INT_RX_TH BIT(8)
++#define INT_RX_TIMEOUT BIT(10)
++#define INT_RX_ERROR BIT(13)
++#define INT_TX_EMPTY BIT(1)
++#define INT_CTS_CHANGE BIT(18)
++#define RX_COUNT GENMASK(25, 16)
++#define FLOW_RTS BIT(4)
++#define FLOW_CTS_SEL BIT(3)
++#define FLOW_RTS_SEL BIT(2)
++#define FLOW_CTS_EN BIT(1)
++#define FLOW_RTS_EN BIT(0)
++#define ALT_DMA_RX_EN BIT(17)
++#define AK_DMA_WINDOW 128
++#define INT_TX_END BIT(17)
++#define ST_TX_BUSY BIT(19)
++
++struct ak3918_uart {
++	struct uart_port port;
++	struct clk *clk;
++	struct reset_control *rst;
++	bool console_clk_enabled;
++	bool irq_requested;
++	bool debug_irq_seen;
++	struct dma_chan *rx_chan, *tx_chan;
++ u8 *rx_buf, *tx_buf;
++ dma_addr_t rx_dma, tx_dma;
++ unsigned int rx_pos, rx_target, rx_base, rx_phase, tx_count;
++ bool rx_active, rx_busy, rx_dma_error, tx_busy, tx_loaded, tx_started, shutting_down;
++	bool no_hw_flow;
++
++};
++
++static struct uart_driver ak_uart_driver;
++
++static inline struct ak3918_uart *ak(struct uart_port *p)
++{
++	return container_of(p, struct ak3918_uart, port);
++}
++
++static void ak_w1c(struct uart_port *p, u32 bits)
++{
++	/* STAT is write-one-to-clear; do not turn this into a read-modify-write. */
++	writel_relaxed(bits, p->membase + STAT);
++}
++
++static void ak_set_baud(struct uart_port *p, unsigned int baud)
++{
++	u32 div, frac;
++
++	if (!baud || !p->uartclk)
++		return;
++	div = p->uartclk / (16 * baud);
++	frac = DIV_ROUND_CLOSEST((p->uartclk % (16 * baud)) * 16, 16 * baud);
++	if (frac == 16) {
++		div++;
++		frac = 0;
++	}
++	writel_relaxed((div << 16) | frac, p->membase + BAUD);
++}
++
++static void ak_hw_enable(struct uart_port *p)
++{
++	struct ak3918_uart *u = ak(p);
++	u32 v, rx_irqs = INT_RX_TH | INT_RX_ERROR;
++
++	writel_relaxed(0, p->membase + INT);
++ /* Wait in FIFO for the first byte; no periodic timeout during silence. */
++ writel_relaxed(RX_TH_EN, p->membase + RX_TH);
++ writel_relaxed(0, p->membase + TIMEOUT);
++	ak_w1c(p, ST_RX_ERROR | ST_RX_TH | ST_RX_TIMEOUT | ST_TX_END);
++	v = readl_relaxed(p->membase + CFG);
++	v |= UART_EN | (3 << 0);
++	v &= ~RX_CLR;
++	writel_relaxed(v, p->membase + CFG);
++ v = readl_relaxed(p->membase + ALT) & ~(ALT_DMA_RX_EN | BIT(16));
++ writel_relaxed(v, p->membase + ALT);
++	/* The console uses polling TX; do not enable RX IRQs on its handoff
++	 * port, since stale RX status can otherwise cause an IRQ storm.
++	 */
++	if (!uart_console(p))
++		writel_relaxed(rx_irqs, p->membase + INT);
++	dev_info(p->dev,
++		 "AK UART%d rx=%s cfg=%08x rx_th=%08x alt=%08x int=%08x flow=%08x\n",
++		 p->line, u->rx_chan ? "dma/fifo-idle" : "fifo",
++		 readl_relaxed(p->membase + CFG),
++		 readl_relaxed(p->membase + RX_TH),
++		 readl_relaxed(p->membase + ALT),
++		 readl_relaxed(p->membase + INT),
++		 readl_relaxed(p->membase + FLOW));
++}
++
++static unsigned int ak_tx_empty(struct uart_port *p)
++{
++ u32 status;
++ if (READ_ONCE(ak(p)->tx_busy)) return 0;
++ status = readl_relaxed(p->membase + STAT);
++ return (status & ST_TX_EMPTY) && !(status & ST_TX_BUSY) ? TIOCSER_TEMT : 0;
++}
++
++static void ak_set_mctrl(struct uart_port *p, unsigned int mctrl)
++{
++	struct ak3918_uart *u = ak(p);
++	u32 v = readl_relaxed(p->membase + FLOW);
++
++	if (u->no_hw_flow) {
++		writel_relaxed(v & ~(FLOW_RTS | FLOW_CTS_EN | FLOW_RTS_EN),
++			       p->membase + FLOW);
++		return;
++	}
++
++	/* The SDK AIC8800 LPM driver uses this callback to drive RTS. */
++	if (mctrl & TIOCM_RTS)
++		v |= FLOW_RTS;
++	else
++		v &= ~FLOW_RTS;
++	writel_relaxed(v, p->membase + FLOW);
++}
++
++static unsigned int ak_get_mctrl(struct uart_port *p)
++{
++	return TIOCM_CAR | TIOCM_CTS | TIOCM_DSR;
++}
++
++static void ak_stop_tx(struct uart_port *p)
++{
++	u32 v = readl_relaxed(p->membase + INT);
++
++	writel_relaxed(v & ~INT_TX_EMPTY, p->membase + INT);
++}
++
++static void ak_stop_rx(struct uart_port *p)
++{
++	u32 v = readl_relaxed(p->membase + INT);
++
++	writel_relaxed(v & ~(INT_RX_TH | INT_RX_TIMEOUT | INT_RX_ERROR),
++		       p->membase + INT);
++}
++
++static void ak_tx_dma_begin_wire(struct uart_port *p);
++
++static void ak_start_tx(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ u32 v = readl_relaxed(p->membase + INT);
++
++ if (u->tx_busy) { ak_tx_dma_begin_wire(p); return; }
++ writel_relaxed(v | INT_TX_EMPTY, p->membase + INT);
++}
++
++static const char *ak_uart_type(struct uart_port *p)
++{
++	return p->type == 1 ? "AK3918 UART" : NULL;
++}
++
++static void ak_config_port(struct uart_port *p, int flags)
++{
++	/* serial-core requires a non-zero type for UPF_BOOT_AUTOCONF ports. */
++	p->type = 1;
++}
++
++
++static void ak_rx(struct uart_port *p);
++
++static void ak_rx_dma_begin(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ u32 a, b, fifo;
++ /* Reset only the UART threshold counter, with SRAM routing still off.
++  * Existing FIFO bytes are included in the new epoch's producer base.
++  */
++ writel_relaxed(0, p->membase + RX_TH);
++ writel_relaxed(RX_TH_EN | 63, p->membase + RX_TH);
++ do {
++  a = readl_relaxed(p->membase + RX_TH) >> 16;
++  fifo = (readl_relaxed(p->membase + FIFO) & RX_COUNT) >> 16;
++  b = readl_relaxed(p->membase + RX_TH) >> 16;
++ } while (a != b);
++ u->rx_phase = 0;
++ u->rx_base = (u->rx_pos + fifo - (b & 0x3ff)) % AK_DMA_WINDOW;
++ u->rx_active = true;
++ ak_w1c(p, ST_RX_TH | ST_RX_TIMEOUT);
++ writel_relaxed(readl_relaxed(p->membase + ALT) | ALT_DMA_RX_EN, p->membase + ALT);
++ writel_relaxed(RX_TIMEOUT_EN | 0x280, p->membase + TIMEOUT);
++ writel_relaxed(readl_relaxed(p->membase + INT) |
++        INT_RX_TH | INT_RX_TIMEOUT | INT_RX_ERROR, p->membase + INT);
++}
++
++static void ak_rx_dma_idle(struct uart_port *p)
++{
++ u32 en = readl_relaxed(p->membase + INT);
++ writel_relaxed(0, p->membase + TIMEOUT);
++ writel_relaxed(0, p->membase + RX_TH);
++ writel_relaxed(RX_TH_EN, p->membase + RX_TH);
++ ak_w1c(p, ST_RX_TH | ST_RX_TIMEOUT);
++ writel_relaxed((en & ~INT_RX_TIMEOUT) | INT_RX_TH | INT_RX_ERROR,
++        p->membase + INT);
++ /* Bytes arriving after SRAM routing stopped must not wait for another edge. */
++ if (readl_relaxed(p->membase + FIFO) & RX_COUNT) ak_rx(p);
++}
++
++static void ak_rx_dma_complete(void *arg)
++{
++ struct uart_port *p = arg;
++ struct ak3918_uart *u = ak(p);
++ unsigned long flags;
++ uart_port_lock_irqsave(p, &flags);
++ if (u->shutting_down) goto out;
++ dma_rmb();
++ while (u->rx_pos != u->rx_target) {
++  uart_insert_char(p, 0, ST_RX_ERROR, u->rx_buf[u->rx_pos], TTY_NORMAL);
++  u->rx_pos = (u->rx_pos + 1) % AK_DMA_WINDOW;
++  p->icount.rx++;
++ }
++ tty_flip_buffer_push(&p->state->port);
++ u->rx_busy = false;
++ if (!u->rx_active) ak_rx_dma_idle(p);
++ else writel_relaxed(readl_relaxed(p->membase + INT) |
++              INT_RX_TH | INT_RX_TIMEOUT | INT_RX_ERROR, p->membase + INT);
++out:
++ uart_port_unlock_irqrestore(p, flags);
++}
++
++static void ak_rx_dma_fetch(struct uart_port *p, bool idle)
++{
++ struct ak3918_uart *u = ak(p);
++ struct dma_async_tx_descriptor *desc;
++ u32 count, check, fifo = 0, status;
++ if (u->rx_busy) return;
++ idle = true;
++ writel_relaxed(readl_relaxed(p->membase + INT) &
++        ~(INT_RX_TH | INT_RX_TIMEOUT | INT_RX_ERROR), p->membase + INT);
++ if (idle) {
++  writel_relaxed(readl_relaxed(p->membase + ALT) & ~ALT_DMA_RX_EN, p->membase + ALT);
++  writel_relaxed(0, p->membase + TIMEOUT);
++  u->rx_active = false;
++ }
++ /* Account threshold wraps before sampling the residual byte count. */
++ do {
++  status = readl_relaxed(p->membase + STAT);
++  if (status & ST_RX_TH) {
++   u->rx_phase = (u->rx_phase + 64) % AK_DMA_WINDOW;
++   ak_w1c(p, ST_RX_TH);
++  }
++  count = (readl_relaxed(p->membase + RX_TH) >> 16) & 0x3ff;
++  if (idle) fifo = (readl_relaxed(p->membase + FIFO) & RX_COUNT) >> 16;
++  check = (readl_relaxed(p->membase + RX_TH) >> 16) & 0x3ff;
++ } while (count != check || (readl_relaxed(p->membase + STAT) & ST_RX_TH));
++ u->rx_target = (u->rx_base + u->rx_phase + count - fifo) % AK_DMA_WINDOW;
++ ak_w1c(p, ST_RX_TIMEOUT | (status & (ST_RX_ERROR & ~ST_RX_TH)));
++ if (u->rx_target == u->rx_pos) {
++  if (idle) ak_rx_dma_idle(p);
++  else writel_relaxed(readl_relaxed(p->membase + INT) |
++             INT_RX_TH | INT_RX_TIMEOUT | INT_RX_ERROR, p->membase + INT);
++  return;
++ }
++ /* Copy the peripheral's entire cyclic SRAM window. Only bytes indicated
++  * by the UART producer counter are subsequently delivered to the TTY.
++  */
++ desc = dmaengine_prep_slave_single(u->rx_chan, u->rx_dma, AK_DMA_WINDOW,
++           DMA_DEV_TO_MEM, DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++ if (!desc) {
++  p->icount.overrun++;
++  dev_err_ratelimited(p->dev, "RX DMA descriptor unavailable; using FIFO\n");
++  u->rx_dma_error = true;
++  u->rx_pos = u->rx_target;
++  ak_rx_dma_idle(p);
++  return;
++ }
++ desc->callback = ak_rx_dma_complete;
++ desc->callback_param = p;
++ u->rx_busy = true;
++ if (dma_submit_error(dmaengine_submit(desc))) {
++  u->rx_busy = false;
++  dev_err_ratelimited(p->dev, "RX DMA submit failed; using FIFO\n");
++  p->icount.overrun++;
++  u->rx_dma_error = true;
++  u->rx_pos = u->rx_target;
++  dmaengine_terminate_async(u->rx_chan);
++  ak_rx_dma_idle(p);
++  return;
++ }
++ dma_async_issue_pending(u->rx_chan);
++}
++
++static void ak_tx_dma_begin_wire(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ if (!u->tx_loaded || u->tx_started || uart_tx_stopped(p)) return;
++ u->tx_started = true;
++ ak_w1c(p, ST_TX_END);
++ writel_relaxed(readl_relaxed(p->membase + ALT) | BIT(16), p->membase + ALT);
++ writel_relaxed((readl_relaxed(p->membase + INT) & ~INT_TX_EMPTY) |
++        INT_TX_END, p->membase + INT);
++}
++
++static bool ak_tx_dma_wire_done(struct uart_port *p, u32 status)
++{
++ struct ak3918_uart *u = ak(p);
++ return u->tx_busy && u->tx_loaded && u->tx_started &&
++        (status & ST_TX_END) && (status & ST_TX_EMPTY) && !(status & ST_TX_BUSY);
++}
++
++static void ak_tx_dma_complete(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ struct tty_port *port = &p->state->port;
++ u32 en = readl_relaxed(p->membase + INT) & ~(INT_TX_END | INT_TX_EMPTY);
++ writel_relaxed(readl_relaxed(p->membase + ALT) & ~BIT(16), p->membase + ALT);
++ p->icount.tx += u->tx_count;
++ u->tx_busy = u->tx_loaded = u->tx_started = false;
++ if (!uart_tx_stopped(p) && kfifo_len(&port->xmit_fifo)) en |= INT_TX_EMPTY;
++ writel_relaxed(en, p->membase + INT);
++ if (kfifo_len(&port->xmit_fifo) < WAKEUP_CHARS) uart_write_wakeup(p);
++ ak_w1c(p, ST_TX_END);
++}
++
++static void ak_tx_dma_loaded(void *arg)
++{
++ struct uart_port *p = arg;
++ struct ak3918_uart *u = ak(p);
++ unsigned long flags;
++ uart_port_lock_irqsave(p, &flags);
++ if (!u->shutting_down) {
++  u->tx_loaded = true;
++  ak_tx_dma_begin_wire(p);
++ }
++ uart_port_unlock_irqrestore(p, flags);
++}
++
++static bool ak_tx_dma_start(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ struct tty_port *port = &p->state->port;
++ struct dma_async_tx_descriptor *desc;
++ unsigned int n;
++ if (!u->tx_chan || u->tx_busy) return false;
++ n = min_t(unsigned int, kfifo_len(&port->xmit_fifo), AK_DMA_WINDOW) & ~63;
++ if (!n) return false;
++ n = kfifo_out_peek(&port->xmit_fifo, u->tx_buf, n);
++ dma_wmb();
++ desc = dmaengine_prep_slave_single(u->tx_chan, u->tx_dma, n,
++           DMA_MEM_TO_DEV, DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++ if (!desc) return false;
++ desc->callback = ak_tx_dma_loaded;
++ desc->callback_param = p;
++ u->tx_count = n;
++ u->tx_busy = true;
++ u->tx_loaded = u->tx_started = false;
++ writel_relaxed(readl_relaxed(p->membase + INT) & ~INT_TX_EMPTY, p->membase + INT);
++ if (dma_submit_error(dmaengine_submit(desc))) { u->tx_busy = false; return false; }
++ /* Staged bytes now belong to DMA, independent of later tcflush(). */
++ kfifo_skip_count(&port->xmit_fifo, n);
++ if (kfifo_len(&port->xmit_fifo) < WAKEUP_CHARS) uart_write_wakeup(p);
++ dma_async_issue_pending(u->tx_chan);
++ return true;
++}
++
++static void ak_rx(struct uart_port *p)
++{
++	struct ak3918_uart *u = ak(p);
++	u32 st = readl_relaxed(p->membase + STAT);
++
++	unsigned int n = (readl_relaxed(p->membase + FIFO) & RX_COUNT) >> 16;
++	unsigned int had = n;
++
++	while (n--) {
++		u8 ch = readl_relaxed(p->membase + DATA) & 0xff;
++
++		uart_insert_char(p, st, ST_RX_ERROR, ch, TTY_NORMAL);
++		p->icount.rx++;
++	}
++	p->icount.frame += !!(st & BIT(13));
++	p->icount.parity += !!(st & BIT(12));
++	p->icount.overrun += !!(st & BIT(15));
++	ak_w1c(p, ST_RX_ERROR | ST_RX_TH | ST_RX_TIMEOUT);
++ if (had) {
++  tty_flip_buffer_push(&p->state->port);
++  if (u->rx_chan && !u->rx_dma_error && !u->rx_active) ak_rx_dma_begin(p);
++ }
++}
++
++static irqreturn_t ak_irq(int irq, void *data)
++{
++	struct ak3918_uart *u = data;
++	struct uart_port *p = &u->port;
++	struct tty_port *tport = &p->state->port;
++	u8 ch;
++ unsigned long flags;
++ u32 st;
++ uart_port_lock_irqsave(p, &flags);
++ if (u->shutting_down) goto irq_out;
++ st = readl_relaxed(p->membase + STAT);
++
++	if (!u->debug_irq_seen) {
++		u->debug_irq_seen = true;
++		dev_info(p->dev,
++			 "AK UART%d first irq stat=%08x fifo=%08x rx_th=%08x int=%08x\n",
++			 p->line, st, readl_relaxed(p->membase + FIFO),
++			 readl_relaxed(p->membase + RX_TH), readl_relaxed(p->membase + INT));
++	}
++	if (st & (ST_RX_TH | ST_RX_TIMEOUT | ST_RX_ERROR)) {
++  if (u->rx_active) ak_rx_dma_fetch(p, st & ST_RX_TIMEOUT);
++  else if (!u->rx_busy) ak_rx(p);
++ }
++ if (ak_tx_dma_wire_done(p, st)) {
++  ak_tx_dma_complete(p);
++ }
++	if (!u->tx_busy && !uart_tx_stopped(p) && (readl_relaxed(p->membase + INT) & INT_TX_EMPTY) &&
++     (st & ST_TX_EMPTY) && !ak_tx_dma_start(p)) {
++		while (kfifo_peek_len(&tport->xmit_fifo) &&
++		       !(readl_relaxed(p->membase + STAT) & ST_TX_FULL)) {
++			if (!kfifo_get(&tport->xmit_fifo, &ch))
++				break;
++			writel_relaxed((u32)ch << 16, p->membase + DATA);
++			p->icount.tx++;
++		}
++		if (!kfifo_peek_len(&tport->xmit_fifo))
++			ak_stop_tx(p);
++		else if (kfifo_len(&tport->xmit_fifo) < WAKEUP_CHARS)
++			uart_write_wakeup(p);
++	}
++	if (st & ST_TX_END) ak_w1c(p, ST_TX_END);
++irq_out:
++ uart_port_unlock_irqrestore(p, flags);
++ return IRQ_HANDLED;
++}
++
++static void ak_set_termios(struct uart_port *p, struct ktermios *t,
++			   const struct ktermios *old)
++{
++	unsigned int baud = uart_get_baud_rate(p, t, old, 1200, 4000000);
++	struct ak3918_uart *u = ak(p);
++	u32 v;
++
++	if (u->no_hw_flow)
++		t->c_cflag &= ~CRTSCTS;
++	t->c_cflag &= ~(CSTOPB | PARENB | PARODD | CSIZE);
++	t->c_cflag |= CS8 | CLOCAL;
++	ak_set_baud(p, baud);
++	/* The console handoff was initialized above.  In particular, do not
++	 * rewrite CFG when serial-core opens ttySAK0 after kexec: this port is
++	 * still the live boot console and CFG writes can disturb the handoff.
++	 */
++	if (uart_console(p)) {
++		uart_update_timeout(p, t->c_cflag, baud);
++		return;
++	}
++	v = readl_relaxed(p->membase + CFG);
++	v &= ~(GENMASK(13, 11) | GENMASK(5, 4) | GENMASK(3, 2) | GENMASK(1, 0));
++	v |= (3 << 0) | (1 << 4) | (1 << 2);
++	writel_relaxed(v, p->membase + CFG);
++
++	/* SDK default is AICBT_UART_FLOWCTRL_ENABLE. */
++	v = readl_relaxed(p->membase + FLOW);
++	v &= ~(FLOW_RTS | FLOW_CTS_EN | FLOW_RTS_EN);
++	if (t->c_cflag & CRTSCTS)
++		v |= FLOW_CTS_EN | FLOW_RTS_EN;
++	writel_relaxed(v, p->membase + FLOW);
++	if (t->c_cflag & CRTSCTS)
++		ak_set_mctrl(p, TIOCM_RTS);
++	dev_info(p->dev,
++		 "AK UART%d termios cflag=%08x baud=%u cfg=%08x flow=%08x\n",
++		 p->line, t->c_cflag, baud, readl_relaxed(p->membase + CFG),
++		 readl_relaxed(p->membase + FLOW));
++	uart_update_timeout(p, t->c_cflag, baud);
++}
++
++static int ak_dma_configure(struct ak3918_uart *u);
++
++static int ak_startup(struct uart_port *p)
++{
++	struct ak3918_uart *u = ak(p);
++	int ret = clk_prepare_enable(u->clk);
++
++	if (ret)
++		return ret;
++	/*
++	 * The bootloader/earlycon may already be using the UART selected as
++	 * the kernel console.  Pulsing its reset here loses the handoff state
++	 * and can leave the kexec kernel without a working console.  Reset
++	 * secondary ports before bringing them up, as the vendor driver did.
++	 */
++	if (!uart_console(p)) {
++		ret = reset_control_reset(u->rst);
++		if (ret)
++			goto err_clk;
++	}
++	if (uart_console(p)) {
++		/* Keep RX polling-only, but provide an IRQ consumer for TX_EMPTY. */
++		writel_relaxed(0, p->membase + INT);
++		ak_w1c(p, ST_RX_ERROR | ST_RX_TH | ST_RX_TIMEOUT | ST_TX_END);
++		readl_relaxed(p->membase + INT);
++	}
++ ret = ak_dma_configure(u);
++ if (ret) goto err_clk;
++ ret = request_irq(p->irq, ak_irq, 0, dev_name(p->dev), u);
++	if (ret)
++		goto err_clk;
++	u->irq_requested = true;
++ u->shutting_down = false;
++ u->rx_pos = u->rx_base = u->rx_phase = 0;
++ u->rx_active = u->rx_busy = u->rx_dma_error = false;
++ u->tx_busy = u->tx_loaded = u->tx_started = false;
++ if (!uart_console(p)) ak_hw_enable(p);
++	return 0;
++err_clk:
++	clk_disable_unprepare(u->clk);
++	return ret;
++}
++
++static void ak_shutdown(struct uart_port *p)
++{
++ struct ak3918_uart *u = ak(p);
++ unsigned long flags;
++ uart_port_lock_irqsave(p, &flags);
++ u->shutting_down = true;
++ writel_relaxed(0, p->membase + INT);
++ writel_relaxed(readl_relaxed(p->membase + ALT) & ~(ALT_DMA_RX_EN | BIT(16)),
++        p->membase + ALT);
++ writel_relaxed(0, p->membase + TIMEOUT);
++ uart_port_unlock_irqrestore(p, flags);
++
++	writel_relaxed(0, p->membase + INT);
++	if (u->irq_requested) {
++		free_irq(p->irq, u);
++		u->irq_requested = false;
++	}
++ if (u->rx_chan && dmaengine_terminate_sync(u->rx_chan)) {
++  dmaengine_synchronize(u->rx_chan);
++  dev_err(p->dev, "RX DMA did not quiesce; retaining its mapping\n");
++ }
++ if (u->tx_chan && dmaengine_terminate_sync(u->tx_chan)) {
++  dmaengine_synchronize(u->tx_chan);
++  dev_err(p->dev, "TX DMA did not quiesce; retaining its mapping\n");
++ }
++ clk_disable_unprepare(u->clk);
++}
++
++static const struct uart_ops ak_ops = {
++	.tx_empty = ak_tx_empty,
++	.stop_tx = ak_stop_tx,
++	.stop_rx = ak_stop_rx,
++	.start_tx = ak_start_tx,
++	.set_mctrl = ak_set_mctrl,
++	.get_mctrl = ak_get_mctrl,
++	.startup = ak_startup,
++	.shutdown = ak_shutdown,
++	.set_termios = ak_set_termios,
++	.type = ak_uart_type,
++	.config_port = ak_config_port,
++};
++
++static void ak_putchar(struct uart_port *p, unsigned char ch)
++{
++	/*
++	 * Do not deadlock the decompressor/earlycon if kexec leaves a
++	 * partially-full FIFO behind.  The vendor boot path can leave TX_FULL
++	 * asserted until the new kernel reinitialises the block.  Dropping a
++	 * character is preferable to stalling boot indefinitely.
++	 */
++	if (readl_relaxed(p->membase + STAT) & ST_TX_FULL)
++		return;
++	writel_relaxed((u32)ch << 16, p->membase + DATA);
++}
++
++static void ak_console_write(struct console *co, const char *s, unsigned int n)
++{
++	struct uart_port *p = ak_uart_driver.state[co->index].uart_port;
++	unsigned long flags;
++
++	if (!p)
++		return;
++	spin_lock_irqsave(&p->lock, flags);
++	uart_console_write(p, s, n, ak_putchar);
++	spin_unlock_irqrestore(&p->lock, flags);
++}
++
++static int ak_console_setup(struct console *co, char *options)
++{
++	struct uart_port *p;
++	struct ak3918_uart *u;
++
++	if (co->index < 0 || co->index >= ak_uart_driver.nr)
++		return -EINVAL;
++	p = ak_uart_driver.state[co->index].uart_port;
++	if (!p)
++		return -ENODEV;
++	u = ak(p);
++	/* uart_set_options() programs hardware before startup() is called. */
++	if (!u->console_clk_enabled) {
++		int ret = clk_prepare_enable(u->clk);
++
++		if (ret)
++			return ret;
++		u->console_clk_enabled = true;
++	}
++	/* Do not call uart_set_options here.  The console can be registered
++	 * before the platform probe has completed, and the AK3918 handoff must
++	 * not be reprogrammed from that early callback.  startup/set_termios
++	 * performs the normal configuration once ttySAK0 is opened.
++	 */
++	writel_relaxed(0, p->membase + INT);
++	ak_w1c(p, ST_RX_ERROR | ST_RX_TH | ST_RX_TIMEOUT | ST_TX_END);
++	return 0;
++}
++
++static struct console ak_console = {
++	.name = "ttySAK",
++	.write = ak_console_write,
++	.setup = ak_console_setup,
++	/*
++	 * Do not use uart_console_device() here.  This console can be
++	 * registered while the serial core is still publishing tty_driver;
++	 * resolving co->data->tty_driver in that window breaks the kexec
++	 * handoff.  The console remains a ttySAK console; this callback only
++	 * supplies the optional sysfs device association.
++	 */
++	.device = NULL,
++	.flags = CON_PRINTBUFFER,
++	.index = -1,
++	.data = &ak_uart_driver,
++};
++
++static struct uart_driver ak_uart_driver = {
++	.owner = THIS_MODULE,
++	.driver_name = "ak3918-uart",
++	.dev_name = "ttySAK",
++	.major = 4,
++	.minor = 64,
++	.nr = 3,
++#ifdef CONFIG_SERIAL_AK3918_CONSOLE
++	.cons = &ak_console,
++#endif
++};
++
++
++static void ak_dma_release(void *arg)
++{
++ struct ak3918_uart *u = arg;
++ if (u->rx_chan) {
++  if (dmaengine_terminate_sync(u->rx_chan)) { dmaengine_synchronize(u->rx_chan); return; }
++  dma_free_coherent(u->rx_chan->device->dev, AK_DMA_WINDOW, u->rx_buf, u->rx_dma);
++  dma_release_channel(u->rx_chan);
++ }
++ if (u->tx_chan) {
++  if (dmaengine_terminate_sync(u->tx_chan)) { dmaengine_synchronize(u->tx_chan); return; }
++  dma_free_coherent(u->tx_chan->device->dev, AK_DMA_WINDOW, u->tx_buf, u->tx_dma);
++  dma_release_channel(u->tx_chan);
++ }
++}
++
++
++static int ak_dma_configure(struct ak3918_uart *u)
++{
++ struct dma_slave_config cfg = {0};
++ int ret;
++ if (u->rx_chan) {
++  cfg.direction = DMA_DEV_TO_MEM;
++  cfg.src_addr = u->port.mapbase + DATA;
++  cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE;
++  cfg.src_port_window_size = AK_DMA_WINDOW;
++  ret = dmaengine_slave_config(u->rx_chan, &cfg);
++  if (ret) return ret;
++ }
++ if (u->tx_chan) {
++  memset(&cfg, 0, sizeof(cfg));
++  cfg.direction = DMA_MEM_TO_DEV;
++  cfg.dst_addr = u->port.mapbase + DATA;
++  cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE;
++  cfg.dst_port_window_size = AK_DMA_WINDOW;
++  ret = dmaengine_slave_config(u->tx_chan, &cfg);
++  if (ret) return ret;
++ }
++ return 0;
++}
++
++static int ak_dma_request(struct device *dev, struct ak3918_uart *u)
++{
++  int ret;
++ if (of_property_match_string(dev->of_node, "dma-names", "rx") >= 0) {
++  u->rx_chan = dma_request_chan(dev, "rx");
++  if (IS_ERR(u->rx_chan)) return PTR_ERR(u->rx_chan);
++  u->rx_buf = dma_alloc_coherent(u->rx_chan->device->dev, AK_DMA_WINDOW,
++            &u->rx_dma, GFP_KERNEL);
++  if (!u->rx_buf) { dma_release_channel(u->rx_chan); u->rx_chan = NULL; return -ENOMEM; }
++
++ }
++ if (of_property_match_string(dev->of_node, "dma-names", "tx") >= 0) {
++  u->tx_chan = dma_request_chan(dev, "tx");
++  if (IS_ERR(u->tx_chan)) { ret = PTR_ERR(u->tx_chan); u->tx_chan = NULL; goto fail; }
++  u->tx_buf = dma_alloc_coherent(u->tx_chan->device->dev, AK_DMA_WINDOW,
++            &u->tx_dma, GFP_KERNEL);
++  if (!u->tx_buf) { dma_release_channel(u->tx_chan); u->tx_chan = NULL; ret = -ENOMEM; goto fail; }
++
++ }
++ ret = ak_dma_configure(u);
++ if (ret) goto fail;
++ return devm_add_action_or_reset(dev, ak_dma_release, u);
++fail:
++ ak_dma_release(u);
++ return ret;
++}
++
++static int ak_probe(struct platform_device *pdev)
++{
++	struct ak3918_uart *u;
++	struct resource *r;
++	int line, ret;
++
++	u = devm_kzalloc(&pdev->dev, sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++	r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	u->port.membase = devm_ioremap_resource(&pdev->dev, r);
++	if (IS_ERR(u->port.membase))
++		return PTR_ERR(u->port.membase);
++	u->port.mapbase = r->start;
++	u->port.irq = platform_get_irq(pdev, 0);
++	if (u->port.irq < 0)
++		return u->port.irq;
++	u->clk = devm_clk_get(&pdev->dev, NULL);
++	if (IS_ERR(u->clk))
++		return PTR_ERR(u->clk);
++	u->rst = devm_reset_control_get_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(u->rst))
++		return PTR_ERR(u->rst);
++ u->no_hw_flow = of_property_read_bool(pdev->dev.of_node,
++               "anyka,no-hw-flow-control");
++	u->port.uartclk = clk_get_rate(u->clk);
++	u->port.fifosize = 64;
++	u->port.iotype = UPIO_MEM;
++	u->port.flags = UPF_BOOT_AUTOCONF;
++	u->port.ops = &ak_ops;
++	u->port.dev = &pdev->dev;
++	line = of_alias_get_id(pdev->dev.of_node, "serial");
++	if (line < 0 || line >= ak_uart_driver.nr) return -EINVAL;
++ u->port.line = line;
++ ret = ak_dma_request(&pdev->dev, u);
++ if (ret) return dev_err_probe(&pdev->dev, ret, "DMA channel setup failed\n");
++ platform_set_drvdata(pdev, u);
++	ret = uart_add_one_port(&ak_uart_driver, &u->port);
++	if (ret)
++		return ret;
++	dev_info(&pdev->dev, "AK3918 UART%d irq %d clk %u Hz\n", u->port.line,
++		 u->port.irq, (unsigned int)u->port.uartclk);
++	return 0;
++}
++
++static void ak_remove(struct platform_device *pdev)
++{
++	struct ak3918_uart *u = platform_get_drvdata(pdev);
++
++	uart_remove_one_port(&ak_uart_driver, &u->port);
++	if (u->console_clk_enabled)
++		clk_disable_unprepare(u->clk);
++}
++
++static const struct of_device_id ak_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-uart" },
++	{ .compatible = "anyka,ak3918av130-uart0" },
++	{ .compatible = "anyka,ak3918av130-uart1" },
++	{ .compatible = "anyka,ak3918av130-uart2" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ak_of_match);
++static struct platform_driver ak_platform_driver = {
++	.probe = ak_probe,
++	.remove = ak_remove,
++	.driver = { .name = "ak3918-uart", .of_match_table = ak_of_match },
++};
++
++static int __init ak_init(void)
++{
++	int ret = uart_register_driver(&ak_uart_driver);
++
++	if (!ret)
++		ret = platform_driver_register(&ak_platform_driver);
++	if (ret)
++		uart_unregister_driver(&ak_uart_driver);
++	return ret;
++}
++module_init(ak_init);
++static void __exit ak_exit(void)
++{
++	platform_driver_unregister(&ak_platform_driver);
++	uart_unregister_driver(&ak_uart_driver);
++}
++module_exit(ak_exit);
++
++static void ak_early_write(struct console *co, const char *s, unsigned int n)
++{
++	struct uart_port *p = co->data;
++
++	while (n--)
++		ak_putchar(p, *s++);
++}
++
++static int __init ak_early_setup(struct earlycon_device *dev, const char *opt)
++{
++	dev->con->write = ak_early_write;
++	dev->con->data = &dev->port;
++	return 0;
++}
++
++OF_EARLYCON_DECLARE(ak3918_uart, "anyka,ak3918av130-uart", ak_early_setup);
++OF_EARLYCON_DECLARE(ak3918_uart0, "anyka,ak3918av130-uart0", ak_early_setup);
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 UART");
