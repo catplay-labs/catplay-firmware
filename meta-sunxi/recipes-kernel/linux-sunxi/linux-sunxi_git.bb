@@ -58,6 +58,7 @@ SRC_URI:append = " file://drivers/nvmem/0001-nvmem-sunxi-sid-add-V821-USB-PHY-ca
 SRC_URI:append = " file://arch/riscv/boot/dts/allwinner/sun300i-v821b.dtsi;subdir=."
 SRC_URI:append = " file://drivers/soc/sunxi/0001-soc-allwinner-finish-V821-platform-integration.patch"
 SRC_URI:append = " file://drivers/mtd/0001-mtd-add-read-only-bad-block-aware-mtdblock-device.patch"
+SRC_URI:append = " file://drivers/mtd/0003-mtd-add-FIT-rootfs-read-only-block-device.patch"
 SRC_URI:append = " file://drivers/mtd/spi-nand/0001-mtd-spi-nand-add-GigaDevice-clone-VID-D8.patch"
 SRC_URI:append = " file://drivers/mtd/spi-nand/0002-mtd-spi-nand-enable-DTR-read-for-GD5F1GM7RE.patch"
 SRC_URI:append = " file://drivers/mtd/spi-nand/0003-mtd-spinand-add-Foresee-FS35ND01G-S1F1.patch"

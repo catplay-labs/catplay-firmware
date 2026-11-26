@@ -1,0 +1,589 @@
+Subject: [PATCH] mtd: add read-only FIT rootfs block translation
+
+Upstream-Status: Pending
+
+diff --git a/drivers/mtd/Kconfig b/drivers/mtd/Kconfig
+--- a/drivers/mtd/Kconfig
++++ b/drivers/mtd/Kconfig
+@@ -1,3 +1,15 @@
++config MTD_FIT_RO
++	tristate "Read-only FIT rootfs block device"
++	depends on MTD && OF && BLOCK
++	select MTD_BLKDEVS
++	select LIBFDT
++	select CRC32
++	select CRYPTO
++	select CRYPTO_SHA256
++	help
++	  Expose external /images/rootfs from FITs selected by /chosen/rootdisk
++	  or the root=/dev/mtdfitroN kernel command line.
++
+ menuconfig MTD
+ 	tristate "Memory Technology Device (MTD) support"
+ 	imply NVMEM
+diff --git a/drivers/mtd/Makefile b/drivers/mtd/Makefile
+--- a/drivers/mtd/Makefile
++++ b/drivers/mtd/Makefile
+@@ -3,6 +3,7 @@
+ # Makefile for the memory technology device drivers.
+ #
+ 
++obj-$(CONFIG_MTD_FIT_RO) += mtdfitro.o
+ # Core functionality.
+ obj-$(CONFIG_MTD)		+= mtd.o
+ mtd-y				:= mtdcore.o mtdsuper.o mtdconcat.o mtdpart.o mtdchar.o
+diff --git a/drivers/mtd/mtdfitro.c b/drivers/mtd/mtdfitro.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/mtd/mtdfitro.c
+@@ -0,0 +1,543 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * FIT /images/rootfs read-only MTD block translation.
++ * Select MTDs through /chosen/rootdisk or root=/dev/mtdfitroN.
++ * No nested mtdblock/fitblk device.
++ * External FIT data only; logical NAND layout skips factory/runtime bad EBs.
++ */
++#include <linux/crypto.h>
++#include <linux/crc32.h>
++#include <crypto/hash.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/kdev_t.h>
++#include <linux/libfdt.h>
++#include <linux/module.h>
++#include <linux/mtd/blktrans.h>
++#include <linux/mtd/mtd.h>
++#include <linux/of.h>
++#include <linux/overflow.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/vmalloc.h>
++
++#define FITRO_BLOCK_SIZE 4096U
++#define FITRO_MAX_FDT SZ_256K
++#define FITRO_SHA256_SIZE 32
++#define FITRO_CRC32_SIZE 4
++
++enum fitro_hash_algo {
++	FITRO_HASH_CRC32,
++	FITRO_HASH_SHA256,
++};
++
++struct fitro_hash {
++	enum fitro_hash_algo algo;
++	u8 expected[FITRO_SHA256_SIZE];
++};
++
++/* Built-in cmdline: mtdfitro.verify_hash=1; default: off. */
++static bool verify_hash;
++module_param(verify_hash, bool, 0444);
++MODULE_PARM_DESC(verify_hash, "Verify the FIT rootfs SHA-256 (preferred) or CRC32 before registering the device");
++
++/* Non-critical mode warns on a digest mismatch, but still exposes rootfs. */
++static bool verify_hash_crit;
++module_param(verify_hash_crit, bool, 0444);
++MODULE_PARM_DESC(verify_hash_crit, "Fail rootfs registration on hash mismatch (default: false)");
++
++struct fitro {
++	struct mtd_blktrans_dev dev; /* must be first: blktrans frees the dev */
++	u64 data_off;
++	u64 data_len;
++	u64 exposed_len;
++	u32 good_ebs;
++	u32 eb_map[];
++};
++
++static struct device_node *fitro_rootdisk;
++static int fitro_rootdev = -1;
++
++/* Root selectors: begin */
++#define FITRO_MATCH_DT BIT(0)
++#define FITRO_MATCH_ROOT BIT(1)
++
++static int fitro_root_index(const char *root)
++{
++	static const char prefix[] = "/dev/mtdfitro";
++	const char *p;
++	unsigned int index = 0;
++
++	if (strncmp(root, prefix, sizeof(prefix) - 1))
++		return -1;
++	p = root + sizeof(prefix) - 1;
++	if (!*p || (*p == '0' && p[1]))
++		return -1;
++	for (; *p; p++) {
++		unsigned int digit;
++
++		if (*p < '0' || *p > '9')
++			return -1;
++		digit = *p - '0';
++		if (index > (MINORMASK - digit) / 10)
++			return -1;
++		index = index * 10 + digit;
++	}
++	return index;
++}
++
++static int fitro_cmdline_index(char *cmdline)
++{
++	char *args = skip_spaces(cmdline), *param, *value;
++	int index = -1;
++
++	while (*args) {
++		args = next_arg(args, &param, &value);
++		if (!value && !strcmp(param, "--"))
++			break;
++		/* A later unrelated/empty root= cancels an earlier FIT selector. */
++		if (value && !strcmp(param, "root"))
++			index = fitro_root_index(value);
++	}
++	return index;
++}
++
++static unsigned int fitro_match(struct mtd_info *mtd)
++{
++	unsigned int match = 0;
++
++	if (fitro_rootdisk && fitro_rootdisk == mtd_get_of_node(mtd))
++		match |= FITRO_MATCH_DT;
++	if (fitro_rootdev >= 0 && fitro_rootdev == mtd->index)
++		match |= FITRO_MATCH_ROOT;
++	return match;
++}
++/* Root selectors: end */
++
++static void fitro_log_targets(void)
++{
++	struct mtd_info *mtd;
++	char root[32] = "none";
++
++	if (fitro_rootdev >= 0)
++		snprintf(root, sizeof(root), "/dev/mtdfitro%d", fitro_rootdev);
++	if (!fitro_rootdisk) {
++		pr_info("mtdfitro: probe targets: DT rootdisk=none; root=%s\n", root);
++		return;
++	}
++	/* Called before blktrans registration: its add_mtd callback holds
++	 * mtd_table_mutex and must not perform this lookup recursively.
++	 */
++	mtd = of_get_mtd_device_by_node(fitro_rootdisk);
++	if (IS_ERR(mtd)) {
++		pr_info("mtdfitro: probe targets: DT rootdisk=%pOF (MTD pending); root=%s\n",
++			fitro_rootdisk, root);
++	} else {
++		pr_info("mtdfitro: probe targets: DT rootdisk=/dev/mtdfitro%d; root=%s\n",
++			mtd->index, root);
++		put_mtd_device(mtd);
++	}
++}
++
++static int fitro_read(struct fitro *f, struct mtd_info *mtd,
++		      u64 offset, void *dst, size_t length)
++{
++	u64 capacity = (u64)f->good_ebs * mtd->erasesize;
++	u8 *p = dst;
++
++	if (offset > capacity || length > capacity - offset)
++		return -ERANGE;
++
++	while (length) {
++		u32 in_eb;
++		u64 leb = div_u64_rem(offset, mtd->erasesize, &in_eb);
++		size_t n = min_t(size_t, length, mtd->erasesize - in_eb);
++		loff_t physical;
++		size_t retlen = 0;
++		int ret;
++
++		if (leb >= f->good_ebs)
++			return -ERANGE;
++		physical = (u64)f->eb_map[leb] * mtd->erasesize + in_eb;
++		ret = mtd_read(mtd, physical, n, &retlen, p);
++		if ((ret && !mtd_is_bitflip(ret)) || retlen != n)
++			return ret ? ret : -EIO;
++		offset += n;
++		p += n;
++		length -= n;
++	}
++	return 0;
++}
++
++static int fitro_map_eraseblocks(struct fitro *f, struct mtd_info *mtd,
++				 u32 blocks)
++{
++	u32 i;
++
++	for (i = 0; i < blocks; i++) {
++		int bad = mtd_block_isbad(mtd, (loff_t)i * mtd->erasesize);
++
++		if (bad < 0)
++			return bad;
++		if (!bad)
++			f->eb_map[f->good_ebs++] = i;
++	}
++	return f->good_ebs ? 0 : -ENOSPC;
++}
++
++static int fitro_prop_u64(const void *fdt, int node,
++			  const char *name, u64 *result)
++{
++	const fdt32_t *p;
++	int len;
++
++	p = fdt_getprop(fdt, node, name, &len);
++	if (!p)
++		return -ENOENT;
++	if (len == sizeof(fdt32_t)) {
++		*result = fdt32_to_cpu(p[0]);
++		return 0;
++	}
++	if (len == 2 * sizeof(fdt32_t)) {
++		*result = ((u64)fdt32_to_cpu(p[0]) << 32) |
++			   fdt32_to_cpu(p[1]);
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static bool fitro_prop_string(const void *fdt, int node,
++			      const char *name, const char *expected)
++{
++	const char *value;
++	int len;
++
++	value = fdt_getprop(fdt, node, name, &len);
++	return value && len == strlen(expected) + 1 &&
++	       !memcmp(value, expected, len);
++}
++
++/* Prefer SHA-256 when FIT provides both algorithms. A malformed SHA-256
++ * hash must fail verification rather than falling back to CRC32.
++ */
++static int fitro_expected_hash(const void *fdt, int image,
++			       struct fitro_hash *hash)
++{
++	int child, sha_count = 0, crc_count = 0;
++	u8 sha[FITRO_SHA256_SIZE], crc[FITRO_CRC32_SIZE];
++
++	fdt_for_each_subnode(child, fdt, image) {
++		const u8 *value;
++		int len;
++
++		if (fitro_prop_string(fdt, child, "algo", "sha256")) {
++			if (++sha_count != 1)
++				return -EINVAL;
++			value = fdt_getprop(fdt, child, "value", &len);
++			if (!value || len != FITRO_SHA256_SIZE)
++				return -EINVAL;
++			memcpy(sha, value, sizeof(sha));
++		} else if (fitro_prop_string(fdt, child, "algo", "crc32")) {
++			if (++crc_count != 1)
++				return -EINVAL;
++			value = fdt_getprop(fdt, child, "value", &len);
++			if (!value || len != FITRO_CRC32_SIZE)
++				return -EINVAL;
++			memcpy(crc, value, sizeof(crc));
++		}
++	}
++	if (child != -FDT_ERR_NOTFOUND)
++		return -EINVAL;
++	if (sha_count) {
++		hash->algo = FITRO_HASH_SHA256;
++		memcpy(hash->expected, sha, sizeof(sha));
++	} else if (crc_count) {
++		hash->algo = FITRO_HASH_CRC32;
++		memcpy(hash->expected, crc, sizeof(crc));
++	} else {
++		return -ENOENT;
++	}
++	return 0;
++}
++
++static int fitro_hash_payload(struct fitro *f, struct mtd_info *mtd,
++			      const struct fitro_hash *hash)
++{
++	struct crypto_shash *tfm = NULL;
++	struct shash_desc *desc = NULL;
++	u8 *buf = NULL;
++	u8 digest[FITRO_SHA256_SIZE];
++	u32 crc = ~0U;
++	u64 pos;
++	int ret;
++
++	if (hash->algo == FITRO_HASH_SHA256) {
++		tfm = crypto_alloc_shash("sha256", 0, 0);
++		if (IS_ERR(tfm))
++			return PTR_ERR(tfm);
++		desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm),
++			       GFP_KERNEL);
++		if (!desc) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		desc->tfm = tfm;
++		ret = crypto_shash_init(desc);
++		if (ret)
++			goto out;
++	} else if (hash->algo != FITRO_HASH_CRC32) {
++		return -EINVAL;
++	}
++
++	buf = kmalloc(FITRO_BLOCK_SIZE, GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	for (pos = 0; pos < f->data_len; ) {
++		size_t n = min_t(u64, FITRO_BLOCK_SIZE, f->data_len - pos);
++
++		ret = fitro_read(f, mtd, f->data_off + pos, buf, n);
++		if (ret)
++			goto out;
++		if (hash->algo == FITRO_HASH_SHA256) {
++			ret = crypto_shash_update(desc, buf, n);
++			if (ret)
++				goto out;
++		} else {
++			crc = crc32(crc, buf, n);
++		}
++		pos += n;
++		cond_resched();
++	}
++	if (hash->algo == FITRO_HASH_SHA256) {
++		ret = crypto_shash_final(desc, digest);
++		if (!ret && memcmp(digest, hash->expected, FITRO_SHA256_SIZE))
++			ret = -EBADMSG;
++	} else {
++		/* FIT stores U-Boot CRC32 as a 4-byte big-endian integer. */
++		__be32 stored = cpu_to_be32(crc ^ ~0U);
++
++		ret = memcmp(&stored, hash->expected, FITRO_CRC32_SIZE) ?
++			-EBADMSG : 0;
++	}
++out:
++	kfree(buf);
++	kfree(desc);
++	if (tfm)
++		crypto_free_shash(tfm);
++	return ret;
++}
++
++static int fitro_find_rootfs(struct fitro *f, struct mtd_info *mtd)
++{
++	struct fdt_header header;
++	void *tree;
++	u64 offset, payload, aligned, capacity;
++	u32 total;
++	struct fitro_hash hash;
++	int image, ret;
++
++	ret = fitro_read(f, mtd, 0, &header, sizeof(header));
++	if (ret)
++		return ret;
++	if (fdt_magic(&header) != FDT_MAGIC)
++		return -EINVAL;
++	total = fdt_totalsize(&header);
++	capacity = (u64)f->good_ebs * mtd->erasesize;
++	if (total < sizeof(header) || total > FITRO_MAX_FDT ||
++	    total > capacity)
++		return -EINVAL;
++	tree = kvmalloc(total, GFP_KERNEL);
++	if (!tree)
++		return -ENOMEM;
++	ret = fitro_read(f, mtd, 0, tree, total);
++	if (ret)
++		goto out;
++	if (fdt_check_header(tree)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	image = fdt_path_offset(tree, "/images/rootfs");
++	if (image < 0 ||
++	    !fitro_prop_string(tree, image, "type", "filesystem") ||
++	    !fitro_prop_string(tree, image, "compression", "none") ||
++	    fdt_getprop(tree, image, "data", NULL)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = fitro_prop_u64(tree, image, "data-size", &payload);
++	if (ret || !payload) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = fitro_prop_u64(tree, image, "data-position", &offset);
++	if (ret == -ENOENT) {
++		ret = fitro_prop_u64(tree, image, "data-offset", &offset);
++		if (!ret && check_add_overflow(offset, (u64)ALIGN(total, 4),
++					    &offset))
++			ret = -EOVERFLOW;
++	}
++	if (ret)
++		goto out;
++	if (offset < ALIGN(total, 4) ||
++	    !IS_ALIGNED(offset, FITRO_BLOCK_SIZE) ||
++	    check_add_overflow(payload, (u64)FITRO_BLOCK_SIZE - 1,
++			       &aligned)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	aligned = round_down(aligned, (u64)FITRO_BLOCK_SIZE);
++	if (offset > capacity || aligned > capacity - offset ||
++	    aligned / FITRO_BLOCK_SIZE > ULONG_MAX) {
++		ret = -ERANGE;
++		goto out;
++	}
++	f->data_off = offset;
++	f->data_len = payload;
++	f->exposed_len = aligned;
++	if (verify_hash) {
++		ktime_t started;
++		s64 duration_us;
++
++		ret = fitro_expected_hash(tree, image, &hash);
++		if (ret)
++			goto out;
++		started = ktime_get();
++		ret = fitro_hash_payload(f, mtd, &hash);
++		duration_us = ktime_us_delta(ktime_get(), started);
++		pr_info("mtdfitro: %s rootfs %s hash verification took %lld us (ret=%d)\n",
++			mtd->name,
++			hash.algo == FITRO_HASH_SHA256 ? "SHA-256" : "CRC32",
++			duration_us, ret);
++		if (ret == -EBADMSG && !verify_hash_crit) {
++			pr_warn("mtdfitro: %s rootfs %s hash MISMATCH; continuing (verify_hash_crit=0)\n",
++				mtd->name,
++				hash.algo == FITRO_HASH_SHA256 ? "SHA-256" : "CRC32");
++			ret = 0;
++		} else if (ret) {
++			goto out;
++		} else {
++			pr_info("mtdfitro: %s rootfs %s verified\n",
++				mtd->name,
++				hash.algo == FITRO_HASH_SHA256 ? "SHA-256" : "CRC32");
++		}
++	}
++	ret = 0;
++out:
++	kvfree(tree);
++	return ret;
++}
++
++static int fitro_readsect(struct mtd_blktrans_dev *dev,
++			  unsigned long block, char *buf)
++{
++	struct fitro *f = container_of(dev, struct fitro, dev);
++	u64 relative;
++
++	if (block >= f->exposed_len / FITRO_BLOCK_SIZE)
++		return 1;
++	relative = (u64)block * FITRO_BLOCK_SIZE;
++	return !!fitro_read(f, dev->mtd, f->data_off + relative,
++			   buf, FITRO_BLOCK_SIZE);
++}
++
++static void fitro_add_mtd(struct mtd_blktrans_ops *tr, struct mtd_info *mtd)
++{
++	struct fitro *f;
++	unsigned int matched = fitro_match(mtd);
++	u64 blocks;
++	int ret;
++
++	if (!matched || !mtd->erasesize ||
++	    !IS_ALIGNED(mtd->erasesize, FITRO_BLOCK_SIZE))
++		return;
++
++	blocks = div_u64(mtd->size, mtd->erasesize);
++	if (!blocks || blocks > U32_MAX ||
++	    blocks > (SIZE_MAX - sizeof(*f)) / sizeof(u32)) {
++		pr_err("mtdfitro: invalid eraseblock count for %s\n", mtd->name);
++		return;
++	}
++	f = kzalloc(struct_size(f, eb_map, (size_t)blocks), GFP_KERNEL);
++	if (!f) {
++		pr_err("mtdfitro: BBT allocation failed for %s\n", mtd->name);
++		return;
++	}
++	ret = fitro_map_eraseblocks(f, mtd, blocks);
++	if (ret)
++		goto fail;
++	ret = fitro_find_rootfs(f, mtd);
++	if (ret)
++		goto fail;
++
++	f->dev.mtd = mtd;
++	f->dev.tr = tr;
++	f->dev.devnum = mtd->index;
++	f->dev.readonly = 1;
++	f->dev.size = f->exposed_len / FITRO_BLOCK_SIZE;
++	ret = add_mtd_blktrans_dev(&f->dev);
++	if (ret)
++		goto fail;
++	pr_info("mtdfitro%d: %s rootfs offset=%#llx size=%#llx good EBs=%u/%llu matched=%s\n",
++		mtd->index, mtd->name, f->data_off, f->data_len,
++		f->good_ebs, blocks,
++		matched == (FITRO_MATCH_DT | FITRO_MATCH_ROOT) ? "DT+root" :
++		matched & FITRO_MATCH_DT ? "DT" : "root");
++	return;
++fail:
++	pr_err("mtdfitro: %s: unable to expose FIT rootfs: %d\n",
++	       mtd->name, ret);
++	kfree(f);
++}
++
++static void fitro_remove_dev(struct mtd_blktrans_dev *dev)
++{
++	del_mtd_blktrans_dev(dev);
++}
++
++static struct mtd_blktrans_ops fitro_tr = {
++	.name = "mtdfitro",
++	.major = 0,
++	.part_bits = 0,
++	.blksize = FITRO_BLOCK_SIZE,
++	.readsect = fitro_readsect,
++	.add_mtd = fitro_add_mtd,
++	.remove_dev = fitro_remove_dev,
++	.owner = THIS_MODULE,
++};
++
++static int __init fitro_init(void)
++{
++	char *cmdline;
++	int ret;
++
++	cmdline = kstrdup(saved_command_line, GFP_KERNEL);
++	if (!cmdline)
++		return -ENOMEM;
++	fitro_rootdev = fitro_cmdline_index(cmdline);
++	kfree(cmdline);
++	if (of_chosen)
++		fitro_rootdisk = of_parse_phandle(of_chosen, "rootdisk", 0);
++	fitro_log_targets();
++	ret = register_mtd_blktrans(&fitro_tr);
++	if (ret) {
++		of_node_put(fitro_rootdisk);
++		fitro_rootdisk = NULL;
++	}
++	return ret;
++}
++
++static void __exit fitro_exit(void)
++{
++	deregister_mtd_blktrans(&fitro_tr);
++	of_node_put(fitro_rootdisk);
++}
++
++module_init(fitro_init);
++module_exit(fitro_exit);
++MODULE_AUTHOR("CatPlay");
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Read-only FIT EROFS MTD block device with bad-block mapping");
+diff --git a/init/main.c b/init/main.c
+--- a/init/main.c
++++ b/init/main.c
+@@ -148,2 +148,3 @@
+ char *saved_command_line __ro_after_init;
++EXPORT_SYMBOL_GPL(saved_command_line);
+ unsigned int saved_command_line_len __ro_after_init;
