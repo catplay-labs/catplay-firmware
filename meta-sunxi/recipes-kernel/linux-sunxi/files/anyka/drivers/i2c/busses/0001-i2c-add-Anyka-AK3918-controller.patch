@@ -1,0 +1,377 @@
+Subject: [PATCH] i2c: add Anyka AK3918 controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/i2c/busses/Kconfig      |   8 +
+ drivers/i2c/busses/Makefile     |   1 +
+ drivers/i2c/busses/i2c-ak3918.c | 326 ++++++++++++++++++++++++++++++++
+ 3 files changed, 335 insertions(+)
+ create mode 100644 drivers/i2c/busses/i2c-ak3918.c
+
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index d35456994..13ef74fe7 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -6,6 +6,14 @@
+ menu "I2C Hardware Bus support"
+ 	depends on HAS_IOMEM
+ 
++config I2C_AK3918
++	tristate "Anyka AK3918AV130 I2C controller"
++	depends on ARCH_ANYKA && OF
++	select I2C_SMBUS
++	help
++	  Enable the polling-mode I2C master used by the Anyka AK3918AV130.
++	  This is intended for early bring-up before pinctrl is ported.
++
+ comment "PC SMBus host controller drivers"
+ 	depends on PCI
+ 
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index 3755c54b3..a731d219c 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -133,6 +133,7 @@ obj-$(CONFIG_I2C_RCAR)		+= i2c-rcar.o
+ obj-$(CONFIG_I2C_GXP)		+= i2c-gxp.o
+ 
+ # External I2C/SMBus adapter drivers
++obj-$(CONFIG_I2C_AK3918)		+= i2c-ak3918.o
+ obj-$(CONFIG_I2C_DIOLAN_U2C)	+= i2c-diolan-u2c.o
+ obj-$(CONFIG_I2C_DLN2)		+= i2c-dln2.o
+ obj-$(CONFIG_I2C_LJCA)		+= i2c-ljca.o
+diff --git a/drivers/i2c/busses/i2c-ak3918.c b/drivers/i2c/busses/i2c-ak3918.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-ak3918.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Polling I2C master for the Anyka AK3918AV130 TWI blocks. */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#define AK3918_CTRL       0x00
++#define AK3918_STATUS     0x0c
++#define AK3918_DELAY      0x08
++#define AK3918_INTR_EN    0x10
++#define AK3918_CMD        0x14
++#define AK3918_DATA       0x24
++
++#define CTRL_DIV_MASK     GENMASK(12, 0)
++#define STATUS_DONE       BIT(13)
++#define STATUS_NACK       BIT(14)
++#define CTRL_SDA_SHIFT    13
++#define CTRL_SDA_MASK     (0x3 << CTRL_SDA_SHIFT)
++#define CTRL_LEN_SHIFT    15
++#define CTRL_LEN_MASK     (0x1f << CTRL_LEN_SHIFT)
++#define CTRL_DIR_READ     BIT(20)
++#define CTRL_START       BIT(21)
++#define CTRL_ACK_ENABLE   BIT(22)
++#define CTRL_NOSTOP       BIT(23)
++#define CTRL_LASTACK      BIT(24)
++#define CMD_ENABLE        BIT(9)
++#define CMD_START         BIT(8)
++#define CMD_READ          BIT(0)
++
++struct ak3918_i2c {
++	void __iomem *base;
++	struct clk *clk;
++	struct reset_control *rst;
++	u32 bus_freq;
++	u32 sda_delay;
++	u32 interval_scale;
++	int irq;
++	bool irq_requested;
++	struct completion done;
++	struct i2c_adapter adap;
++};
++
++static inline struct ak3918_i2c *to_ak3918(struct i2c_adapter *adap)
++{
++	return i2c_get_adapdata(adap);
++}
++
++static irqreturn_t ak3918_irq(int irq, void *data)
++{
++	struct ak3918_i2c *i2c = data;
++	u32 status = readl_relaxed(i2c->base + AK3918_STATUS);
++
++	if (!(status & STATUS_DONE))
++		return IRQ_NONE;
++
++	/* Clear the level source before returning from handle_level_irq. */
++	writel_relaxed(STATUS_DONE, i2c->base + AK3918_STATUS);
++	readl_relaxed(i2c->base + AK3918_STATUS);
++	complete(&i2c->done);
++	dev_info(&i2c->adap.dev, "IRQ completion STATUS=%08x\n", status);
++	return IRQ_HANDLED;
++}
++
++static int ak3918_wait_done(struct ak3918_i2c *i2c)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(100);
++
++	if (i2c->irq_requested &&
++	    wait_for_completion_timeout(&i2c->done,
++					msecs_to_jiffies(100)))
++		return 0;
++
++	while (!(readl_relaxed(i2c->base + AK3918_STATUS) & STATUS_DONE)) {
++		if (time_after(jiffies, timeout))
++			return -ETIMEDOUT;
++		cpu_relax();
++	}
++	return 0;
++}
++
++static int ak3918_msg(struct ak3918_i2c *i2c, struct i2c_msg *msg, bool last)
++{
++	u32 ctrl, cmd, div, sda_delay;
++	unsigned int i;
++	int ret;
++
++	dev_info(&i2c->adap.dev, "xfer addr=0x%02x flags=%04x len=%u\n",
++		 msg->addr, msg->flags, msg->len);
++
++	if (msg->len > 16)
++		return -EOPNOTSUPP;
++	/* A zero-length SMBus quick probe must not be reported as success
++	 * without touching the controller; use i2cdetect -r for real probing.
++	 */
++	if (!msg->len)
++		return -EOPNOTSUPP;
++
++	ctrl = readl_relaxed(i2c->base + AK3918_CTRL);
++	ctrl &= ~(CTRL_DIV_MASK | CTRL_SDA_MASK | CTRL_LEN_MASK |
++		  CTRL_DIR_READ | CTRL_START | CTRL_ACK_ENABLE |
++		  CTRL_NOSTOP | CTRL_LASTACK);
++	div = min_t(u32, DIV_ROUND_UP(clk_get_rate(i2c->clk),
++				      2 * i2c->bus_freq), 0x2000U);
++	ctrl |= div - 1;
++	if (i2c->sda_delay) {
++		sda_delay = DIV_ROUND_UP(i2c->sda_delay *
++					 (clk_get_rate(i2c->clk) / 1000), 5000000);
++		if (sda_delay > 3)
++			sda_delay = 3;
++	} else {
++		sda_delay = 3;
++	}
++	ctrl |= sda_delay << CTRL_SDA_SHIFT;
++	/* AV130/AK37E encodes the transfer length directly (1 means one byte). */
++	ctrl |= msg->len << CTRL_LEN_SHIFT;
++	ctrl |= CTRL_ACK_ENABLE;
++	if (msg->flags & I2C_M_RD)
++		ctrl |= CTRL_DIR_READ | CTRL_LASTACK | CTRL_START;
++	else if (!last)
++		ctrl |= CTRL_NOSTOP;
++
++	/* DONE and NACK are sticky W1C; a failed address must not poison
++	 * the following transaction. Keep NACK latched during IRQ completion.
++	 */
++	reinit_completion(&i2c->done);
++	writel_relaxed(STATUS_DONE | STATUS_NACK, i2c->base + AK3918_STATUS);
++
++	cmd = (msg->addr << 1) | CMD_ENABLE | CMD_START |
++		      ((msg->flags & I2C_M_RD) ? CMD_READ : 0);
++	/* The AV130 vendor sequence arms CMD1 before configuring the transfer. */
++	writel_relaxed(cmd, i2c->base + AK3918_CMD);
++	if (!(msg->flags & I2C_M_RD)) {
++		/* TX needs CTRL (without START) before its FIFO is populated. */
++		writel_relaxed(ctrl, i2c->base + AK3918_CTRL);
++		for (i = 0; i < msg->len; i += 4) {
++			u32 word = 0;
++			unsigned int n = min(4U, msg->len - i);
++
++			memcpy(&word, msg->buf + i, n);
++			writel_relaxed(word, i2c->base + AK3918_DATA + i);
++		}
++		/* Start only after the TX data is visible to the controller. */
++		ctrl |= CTRL_START;
++	}
++	/* The AV130 controller reports completion in STATUS, not CTRL. */
++	writel_relaxed(ctrl, i2c->base + AK3918_CTRL);
++	ret = ak3918_wait_done(i2c);
++	if (ret) {
++		dev_err(&i2c->adap.dev,
++			"transfer addr=0x%02x %s len=%u timeout STATUS=%08x CTRL=%08x div=%u\n",
++			msg->addr, msg->flags & I2C_M_RD ? "read" : "write",
++			msg->len, readl_relaxed(i2c->base + AK3918_STATUS),
++			readl_relaxed(i2c->base + AK3918_CTRL), div - 1);
++		return ret;
++	}
++
++	if (readl_relaxed(i2c->base + AK3918_STATUS) & STATUS_NACK) {
++		dev_err(&i2c->adap.dev,
++			"transfer addr=0x%02x %s len=%u NACK STATUS=%08x CTRL=%08x div=%u\n",
++			msg->addr, msg->flags & I2C_M_RD ? "read" : "write",
++			msg->len, readl_relaxed(i2c->base + AK3918_STATUS),
++			readl_relaxed(i2c->base + AK3918_CTRL), div - 1);
++		return -EREMOTEIO;
++	}
++
++	if (msg->flags & I2C_M_RD)
++		for (i = 0; i < msg->len; i += 4) {
++			u32 word = readl_relaxed(i2c->base + AK3918_DATA + i);
++			unsigned int n = min(4U, msg->len - i);
++
++			memcpy(msg->buf + i, &word, n);
++		}
++	return 0;
++}
++
++static int ak3918_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
++{
++	struct ak3918_i2c *i2c = to_ak3918(adap);
++	int i, ret;
++
++	for (i = 0; i < num; i++) {
++		ret = ak3918_msg(i2c, &msgs[i], i == num - 1);
++		if (ret)
++			return ret;
++	}
++	return num;
++}
++
++static u32 ak3918_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL |
++	       I2C_FUNC_PROTOCOL_MANGLING;
++}
++
++static const struct i2c_algorithm ak3918_algo = {
++	.master_xfer = ak3918_xfer,
++	.functionality = ak3918_func,
++};
++
++static int ak3918_probe(struct platform_device *pdev)
++{
++	struct ak3918_i2c *i2c;
++	struct resource *res;
++	int ret, irq;
++
++	i2c = devm_kzalloc(&pdev->dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++	init_completion(&i2c->done);
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	i2c->base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++	i2c->clk = devm_clk_get(&pdev->dev, NULL);
++	if (IS_ERR(i2c->clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->clk),
++				     "unable to get TWI clock\n");
++	i2c->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(i2c->rst))
++		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->rst),
++				     "unable to get TWI reset\n");
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return ret;
++	if (i2c->rst) {
++		ret = reset_control_reset(i2c->rst);
++		if (ret)
++			goto disable_clk;
++	}
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq == -EPROBE_DEFER) {
++		ret = irq;
++		goto disable_clk;
++	}
++	if (irq > 0) {
++		i2c->irq = irq;
++		ret = devm_request_irq(&pdev->dev, irq, ak3918_irq, 0,
++				       dev_name(&pdev->dev), i2c);
++		if (ret) {
++			dev_warn(&pdev->dev,
++				 "IRQ %d unavailable (%d), using polling only\n",
++				 irq, ret);
++		} else {
++			i2c->irq_requested = true;
++			dev_info(&pdev->dev, "completion IRQ %d requested\n", irq);
++		}
++	} else if (irq < 0 && irq != -ENXIO) {
++		dev_warn(&pdev->dev,
++			 "no usable completion IRQ (%d), using polling only\n", irq);
++	}
++	if (device_property_read_u32(&pdev->dev, "clock-frequency",
++				     &i2c->bus_freq))
++		i2c->bus_freq = 100000;
++	if (!i2c->bus_freq)
++		i2c->bus_freq = 100000;
++	if (device_property_read_u32(&pdev->dev, "sda-delay", &i2c->sda_delay))
++		i2c->sda_delay = 0;
++	if (device_property_read_u32(&pdev->dev, "interval_scale",
++				     &i2c->interval_scale) || !i2c->interval_scale)
++		i2c->interval_scale = 1;
++	/* Match the vendor EV330/AV130 flow: interval_scale=1 means zero delay. */
++	writel_relaxed((i2c->interval_scale - 1) & 0xfff,
++		       i2c->base + AK3918_DELAY);
++	/* AV130 uses a separate interrupt-enable register; polling is used while
++	 * the cascaded TWI IRQ domain is not yet ported.
++	 */
++	writel_relaxed(0x2, i2c->base + AK3918_INTR_EN);
++	writel_relaxed(CTRL_ACK_ENABLE,
++		       i2c->base + AK3918_CTRL);
++	dev_info(&pdev->dev, "clock=%lu Hz bus=%u Hz\n",
++		 clk_get_rate(i2c->clk), i2c->bus_freq);
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &ak3918_algo;
++	i2c->adap.dev.parent = &pdev->dev;
++	i2c->adap.dev.of_node = pdev->dev.of_node;
++	i2c->adap.nr = of_alias_get_id(pdev->dev.of_node, "i2c");
++	strscpy(i2c->adap.name, "AK3918 AV130 I2C", sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++	ret = i2c->adap.nr >= 0 ? i2c_add_numbered_adapter(&i2c->adap) :
++		i2c_add_adapter(&i2c->adap);
++	if (ret)
++		goto disable_clk;
++	platform_set_drvdata(pdev, i2c);
++	dev_info(&pdev->dev, "registered I2C adapter %d (IRQ completion=%s, status fallback=yes)\n",
++		 i2c->adap.nr, i2c->irq_requested ? "yes" : "no");
++	return 0;
++disable_clk:
++	clk_disable_unprepare(i2c->clk);
++	return ret;
++}
++
++static void ak3918_remove(struct platform_device *pdev)
++{
++	struct ak3918_i2c *i2c = platform_get_drvdata(pdev);
++
++	i2c_del_adapter(&i2c->adap);
++	clk_disable_unprepare(i2c->clk);
++}
++
++static const struct of_device_id ak3918_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-i2c0" },
++	{ .compatible = "anyka,ak3918av130-i2c1" },
++	{ .compatible = "anyka,ak3918av130-i2c2" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_of_match);
++
++static struct platform_driver ak3918_driver = {
++	.probe = ak3918_probe,
++	.remove = ak3918_remove,
++	.driver = {
++		.name = "ak3918-i2c",
++		.of_match_table = ak3918_of_match,
++	},
++};
++module_platform_driver(ak3918_driver);
++
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 I2C master");
++MODULE_LICENSE("GPL");

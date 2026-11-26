@@ -1,0 +1,217 @@
+Subject: [PATCH] watchdog: add AK3918AV130 watchdog and restart
+
+Upstream-Status: Inappropriate [Anyka board bring-up]
+
+diff --git a/drivers/watchdog/ak3918_wdt.c b/drivers/watchdog/ak3918_wdt.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/watchdog/ak3918_wdt.c
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* AK3918AV130 keyed watchdog; counts follow the AV130 SDK timer watchdog. */
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/watchdog.h>
++
++#define AK3918_WDT_COUNT 0x00
++#define AK3918_WDT_CTRL 0x04
++#define AK3918_WDT_COUNT_KEY 0x55000000U
++#define AK3918_WDT_CTRL_KEY 0xaa000000U
++#define AK3918_WDT_ENABLE BIT(0)
++#define AK3918_WDT_RELOAD BIT(1)
++#define AK3918_WDT_HZ 46875U
++#define AK3918_WDT_MAX_TIMEOUT (0x00ffffffU / AK3918_WDT_HZ)
++
++struct ak3918_wdt {
++	void __iomem *base;
++	struct watchdog_device wdd;
++};
++
++static void ak3918_wdt_write(struct ak3918_wdt *wdt, unsigned int reg, u32 value)
++{
++	writel(value, wdt->base + reg);
++	/* Flush posted SYSCTRL writes using a mapped register, not physical 0. */
++	readl(wdt->base + reg);
++}
++
++static void ak3918_wdt_reload(struct ak3918_wdt *wdt, unsigned int ticks)
++{
++	ak3918_wdt_write(wdt, AK3918_WDT_COUNT, AK3918_WDT_COUNT_KEY | ticks);
++	ak3918_wdt_write(wdt, AK3918_WDT_CTRL, AK3918_WDT_CTRL_KEY | AK3918_WDT_ENABLE);
++	ak3918_wdt_write(wdt, AK3918_WDT_CTRL,
++			 AK3918_WDT_CTRL_KEY | AK3918_WDT_ENABLE |
++				 AK3918_WDT_RELOAD);
++}
++
++static int ak3918_wdt_start(struct watchdog_device *wdd)
++{
++	ak3918_wdt_reload(watchdog_get_drvdata(wdd), wdd->timeout * AK3918_WDT_HZ);
++	return 0;
++}
++
++static int ak3918_wdt_stop(struct watchdog_device *wdd)
++{
++	ak3918_wdt_write(watchdog_get_drvdata(wdd), AK3918_WDT_CTRL, AK3918_WDT_CTRL_KEY);
++	return 0;
++}
++
++static int ak3918_wdt_ping(struct watchdog_device *wdd)
++{
++	return ak3918_wdt_start(wdd);
++}
++
++static int ak3918_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
++{
++	if (!timeout || timeout > AK3918_WDT_MAX_TIMEOUT)
++		return -EINVAL;
++	wdd->timeout = timeout;
++	return watchdog_active(wdd) ? ak3918_wdt_start(wdd) : 0;
++}
++
++static int ak3918_wdt_restart(struct watchdog_device *wdd, unsigned long action, void *data)
++{
++	/* Restart also works if userspace never opened /dev/watchdog. */
++	ak3918_wdt_reload(watchdog_get_drvdata(wdd), 1);
++	mdelay(100);
++	return 0;
++}
++
++static const struct watchdog_info ak3918_wdt_info = {
++	.identity = "AK3918AV130 Watchdog",
++	.options = WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
++};
++
++static const struct watchdog_ops ak3918_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = ak3918_wdt_start,
++	.stop = ak3918_wdt_stop,
++	.ping = ak3918_wdt_ping,
++	.set_timeout = ak3918_wdt_set_timeout,
++	.restart = ak3918_wdt_restart,
++};
++
++static int ak3918_wdt_probe(struct platform_device *pdev)
++{
++	struct ak3918_wdt *wdt;
++	struct watchdog_device *wdd;
++	int ret;
++
++	wdt = devm_kzalloc(&pdev->dev, sizeof(*wdt), GFP_KERNEL);
++	if (!wdt)
++		return -ENOMEM;
++	wdt->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(wdt->base))
++		return PTR_ERR(wdt->base);
++	wdd = &wdt->wdd;
++	wdd->parent = &pdev->dev;
++	wdd->info = &ak3918_wdt_info;
++	wdd->ops = &ak3918_wdt_ops;
++	wdd->timeout = 8;
++	wdd->min_timeout = 1;
++	wdd->max_timeout = AK3918_WDT_MAX_TIMEOUT;
++	watchdog_set_drvdata(wdd, wdt);
++	watchdog_set_nowayout(wdd, WATCHDOG_NOWAYOUT);
++	ret = watchdog_init_timeout(wdd, 0, &pdev->dev);
++	if (ret)
++		return ret;
++	/* Registration alone must not start permanent watchdog supervision. */
++	ak3918_wdt_stop(wdd);
++	watchdog_set_restart_priority(wdd, 128);
++	watchdog_stop_on_reboot(wdd);
++	watchdog_stop_on_unregister(wdd);
++	return devm_watchdog_register_device(&pdev->dev, wdd);
++}
++
++static const struct of_device_id ak3918_wdt_match[] = {
++	{ .compatible = "anyka,ak3918av130-wdt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_wdt_match);
++
++static struct platform_driver ak3918_wdt_driver = {
++	.probe = ak3918_wdt_probe,
++	.driver = {
++		.name = "ak3918-wdt",
++		.of_match_table = ak3918_wdt_match,
++	},
++};
++module_platform_driver(ak3918_wdt_driver);
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 watchdog and restart driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -427,6 +427,15 @@
+ 	help
+ 	  Watchdog timer embedded into Airoha SoC. This will reboot your
+ 	  system when the timeout is reached.
++
++config AK3918_WATCHDOG
++	tristate "Anyka AK3918AV130 watchdog"
++	depends on ARCH_ANYKA || COMPILE_TEST
++	depends on HAS_IOMEM
++	select WATCHDOG_CORE
++	help
++	  Support for the keyed AV130 watchdog, including system restart
++	  even when the watchdog has not been opened by userspace.
+ 
+ config ARM_SP805_WATCHDOG
+ 	tristate "ARM SP805 Watchdog"
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -241,3 +241,5 @@
+ obj-$(CONFIG_RAVE_SP_WATCHDOG) += rave-sp-wdt.o
+ obj-$(CONFIG_STPMIC1_WATCHDOG) += stpmic1_wdt.o
+ obj-$(CONFIG_SL28CPLD_WATCHDOG) += sl28cpld_wdt.o
++
++obj-$(CONFIG_AK3918_WATCHDOG) += ak3918_wdt.o
+diff --git a/Documentation/devicetree/bindings/watchdog/anyka,ak3918av130-wdt.yaml b/Documentation/devicetree/bindings/watchdog/anyka,ak3918av130-wdt.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/watchdog/anyka,ak3918av130-wdt.yaml
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/watchdog/anyka,ak3918av130-wdt.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Anyka AK3918AV130 watchdog
++
++maintainers: []
++
++description: |
++  SYSCTRL keyed watchdog with an internal 46875-tick-per-second counter.
++  The watchdog provides system restart independently of userspace enablement.
++
++allOf:
++  - $ref: watchdog.yaml#
++
++properties:
++  compatible:
++    const: anyka,ak3918av130-wdt
++  reg:
++    maxItems: 1
++  timeout-sec:
++    minimum: 1
++    maximum: 357
++    default: 8
++
++required:
++  - compatible
++  - reg
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    watchdog@80000e4 {
++        compatible = "anyka,ak3918av130-wdt";
++        reg = <0x080000e4 0x8>;
++        timeout-sec = <8>;
++    };

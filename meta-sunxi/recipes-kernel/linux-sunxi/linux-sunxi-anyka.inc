@@ -4,5 +4,8 @@ SRC_URI:append = " \
     file://anyka/drivers/irqchip/0001-irqchip-add-Anyka-AK3918-interrupt-controller.patch \
     file://anyka/drivers/clk/anyka/0001-clk-anyka-add-AK3918AV130-clock-controller.patch \
     file://anyka/drivers/reset/0001-reset-add-Anyka-AK3918-reset-controller.patch \
+    file://anyka/drivers/watchdog/0001-watchdog-add-AK3918AV130-support.patch \
     file://anyka/drivers/clocksource/0001-clocksource-add-Anyka-AK3918-timer-support.patch \
+    file://anyka/drivers/pinctrl/anyka/0001-pinctrl-anyka-add-AK3918-controller.patch \
+    file://anyka/drivers/i2c/busses/0001-i2c-add-Anyka-AK3918-controller.patch \
 "

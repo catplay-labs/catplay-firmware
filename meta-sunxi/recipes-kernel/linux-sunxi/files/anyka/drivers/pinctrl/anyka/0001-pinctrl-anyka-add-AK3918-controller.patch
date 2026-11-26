@@ -1,0 +1,1088 @@
+Subject: [PATCH] pinctrl: anyka: add AK3918 controller
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/pinctrl/Kconfig                      |   2 +
+ drivers/pinctrl/Makefile                     |   1 +
+ drivers/pinctrl/anyka/Kconfig                |  10 +
+ drivers/pinctrl/anyka/Makefile               |   4 +
+ drivers/pinctrl/anyka/pinctrl-ak3918-av130.c | 242 ++++++++
+ drivers/pinctrl/anyka/pinctrl-ak3918.c       | 687 +++++++++++++++++++
+ drivers/pinctrl/anyka/pinctrl-ak3918.h       |  69 ++
+ 7 files changed, 1015 insertions(+)
+ create mode 100644 drivers/pinctrl/anyka/Kconfig
+ create mode 100644 drivers/pinctrl/anyka/Makefile
+ create mode 100644 drivers/pinctrl/anyka/pinctrl-ak3918-av130.c
+ create mode 100644 drivers/pinctrl/anyka/pinctrl-ak3918.c
+ create mode 100644 drivers/pinctrl/anyka/pinctrl-ak3918.h
+
+diff --git a/drivers/pinctrl/Kconfig b/drivers/pinctrl/Kconfig
+index eda54aa5f..c7c868fb2 100644
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -11,6 +11,8 @@ if PINCTRL
+ config GENERIC_PINCTRL_GROUPS
+ 	bool
+ 
++source "drivers/pinctrl/anyka/Kconfig"
++
+ config PINMUX
+ 	bool "Support pin multiplexing controllers" if COMPILE_TEST
+ 
+diff --git a/drivers/pinctrl/Makefile b/drivers/pinctrl/Makefile
+index a35d71135..8bd764fd8 100644
+--- a/drivers/pinctrl/Makefile
++++ b/drivers/pinctrl/Makefile
+@@ -76,6 +76,7 @@ obj-y				+= cix/
+ obj-y				+= freescale/
+ obj-$(CONFIG_X86)		+= intel/
+ obj-y				+= mediatek/
++obj-$(CONFIG_PINCTRL_AK3918)	+= anyka/
+ obj-$(CONFIG_PINCTRL_MESON)	+= meson/
+ obj-y				+= microchip/
+ obj-y				+= mvebu/
+diff --git a/drivers/pinctrl/anyka/Kconfig b/drivers/pinctrl/anyka/Kconfig
+new file mode 100644
+index 000000000..21fd2a351
+--- /dev/null
++++ b/drivers/pinctrl/anyka/Kconfig
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config PINCTRL_AK3918
++	tristate "Anyka AK3918 pin controller"
++	depends on ARCH_ANYKA || COMPILE_TEST
++	select PINMUX
++	select PINCONF
++	select GENERIC_PINCONF
++	help
++	  Pin multiplexing and bias configuration for Anyka AK3918.
+diff --git a/drivers/pinctrl/anyka/Makefile b/drivers/pinctrl/anyka/Makefile
+new file mode 100644
+index 000000000..ab917c51d
+--- /dev/null
++++ b/drivers/pinctrl/anyka/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_PINCTRL_AK3918) += pinctrl-ak3918.o
++obj-$(CONFIG_PINCTRL_AK3918) += pinctrl-ak3918-av130.o
+diff --git a/drivers/pinctrl/anyka/pinctrl-ak3918-av130.c b/drivers/pinctrl/anyka/pinctrl-ak3918-av130.c
+new file mode 100644
+index 000000000..b4e787b03
+--- /dev/null
++++ b/drivers/pinctrl/anyka/pinctrl-ak3918-av130.c
+@@ -0,0 +1,242 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Anyka AK3918 AV130 pin data and platform registration. */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include "pinctrl-ak3918.h"
++
++/* The mux choices mirror the AV130 U-Boot pinctrl binding. */
++static const struct ak3918_pin_data ak3918_av130_pins[] = {
++	AK3918_PIN(AK3918_PIN_DATA(0, 0, 0, 0, 0),
++		   AK3918_FUNCS("GPIO0", "UART1_TXD", "SPI1_CLK", "OPCLK1")),
++	AK3918_PIN(AK3918_PIN_DATA(1, 0, 2, 0, 1),
++		   AK3918_FUNCS("GPIO1", "UART1_RXD", "SPI1_DIN", "RMII_RXER")),
++	AK3918_PIN(AK3918_PIN_DATA(2, 0, 4, 0, 2),
++		   AK3918_FUNCS("GPIO2", "", "PWM3", "SPI1_DOUT", "RMII_RXDV")),
++	AK3918_PIN(AK3918_PIN_DATA(3, 0, 6, 0, 3),
++		   AK3918_FUNCS("GPIO3", "SPI1_CS", "RMII_MDIO", "UART1_MX1")),
++	AK3918_PIN(AK3918_PIN_DATA(4, 0, 8, 0, 4),
++		   AK3918_FUNCS("GPIO4", "TWI2_SCL", "SD1_D3", "SPI2_CS1",
++				"RMII_TXEN")),
++	AK3918_PIN(AK3918_PIN_DATA(5, 0, 10, 0, 5),
++		   AK3918_FUNCS("GPIO5", "TWI2_SDA", "SD1_D2", "RMII_MDC")),
++	AK3918_PIN(AK3918_PIN_DATA(6, 0, 12, 0, 6),
++		   AK3918_FUNCS("GPIO6", "TWI0_SDA", "SD1_D1", "RMII_RXD1")),
++	AK3918_PIN(AK3918_PIN_DATA(7, 0, 14, 0, 7),
++		   AK3918_FUNCS("GPIO7", "TWI0_SCL", "SD1_D0", "RMII_TXD0")),
++	AK3918_PIN(AK3918_PIN_DATA(8, 0, 16, 0, 8),
++		   AK3918_FUNCS("GPIO8", "", "", "SD1_MCLK", "SPI2_CLK",
++				"RMII_TXD1")),
++	AK3918_PIN(AK3918_PIN_DATA(9, 0, 18, 0, 9),
++		   AK3918_FUNCS("GPIO9", "CSI_HSYNC", "SD1_CMD", "SPI2_DIN",
++				"SWITCH0_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(10, 0, 20, 0, 10),
++		   AK3918_FUNCS("GPIO10", "CSI_VSYNC", "SPI2_DOUT", "TWI1_SCL",
++				"SWITCH1_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(11, 0, 22, 0, 11),
++		   AK3918_FUNCS("GPIO11", "", "CSI0_SCLK", "PWM2", "SPI2_CS0",
++				"RMII_RXD0", "TWI1_SDA", "SD1_CMD")),
++	AK3918_PIN(AK3918_PIN_DATA(12, 0, 24, 0, 12), AK3918_FUNCS("GPIO12")),
++	AK3918_PIN(AK3918_PIN_DATA(13, 0, 26, 0,
++				   13), // TODO double check missing gpios
++		   AK3918_FUNCS("GPIO13")),
++	AK3918_PIN(AK3918_PIN_DATA(14, 0, 28, 0, 14), AK3918_FUNCS("GPIO14")),
++	AK3918_PIN(AK3918_PIN_DATA(15, 0, 30, 0, 15), AK3918_FUNCS("GPIO15")),
++	AK3918_PIN(AK3918_PIN_DATA(16, 1, 0, 0, 16),
++		   AK3918_FUNCS("GPIO16", "SD1_MCLK", "PWM0", "UART2_RXD",
++				"PWM_CSI3")),
++	AK3918_PIN(AK3918_PIN_DATA(17, 1, 2, 0, 17),
++		   AK3918_FUNCS("GPIO17", "CSI_D0", "SPI1_CS", "SD1_CMD",
++				"PWM3", "UART2_TXD", "CSI3_SCLK",
++				"SWITCH1_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(18, 1, 4, 0, 18),
++		   AK3918_FUNCS("GPIO18", "TWI2_SCL", "CSI_D1", "SPI1_CLK",
++				"SWITCH0_SEL", "UART2_MX0")),
++	AK3918_PIN(AK3918_PIN_DATA(19, 1, 6, 0, 19),
++		   AK3918_FUNCS("GPIO19", "TWI2_SDA", "CSI_D2", "SPI1_DOUT",
++				"SWITCH1_SEL", "UART2_MX1")),
++	AK3918_PIN(AK3918_PIN_DATA(20, 1, 8, 0, 20),
++		   AK3918_FUNCS("GPIO20", "TWI0_SDA", "CSI_D3")),
++	AK3918_PIN(AK3918_PIN_DATA(21, 1, 10, 0, 21),
++		   AK3918_FUNCS("GPIO21", "TWI0_SCL", "CSI_D5")),
++	AK3918_PIN(AK3918_PIN_DATA(22, 1, 12, 0, 22),
++		   AK3918_FUNCS("GPIO22", "CSI0_SCLK", "CSI_D6")),
++	AK3918_PIN(AK3918_PIN_DATA(23, 1, 14, 0, 23),
++		   AK3918_FUNCS("GPIO23", "", "CSI_D4", "CSI2_SCLK",
++				"SWITCH0_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(24, 1, 16, 0, 24),
++		   AK3918_FUNCS("GPIO24", "SPI1_CS", "SD1_D1")),
++	AK3918_PIN(AK3918_PIN_DATA(25, 1, 18, 0, 25),
++		   AK3918_FUNCS("GPIO25", "SPI1_CLK", "SD1_D0")),
++	AK3918_PIN(AK3918_PIN_DATA(26, 1, 20, 0, 26),
++		   AK3918_FUNCS("GPIO26", "SPI1_DOUT", "SD1_CMD")),
++	AK3918_PIN(AK3918_PIN_DATA(27, 1, 22, 0, 27),
++		   AK3918_FUNCS("GPIO27", "SPI1_DIN", "SD1_MCLK", "PWM1")),
++	AK3918_PIN(AK3918_PIN_DATA(28, 1, 24, 0, 28), AK3918_FUNCS("GPIO28")),
++	AK3918_PIN(AK3918_PIN_DATA(29, 1, 26, 0, 29), AK3918_FUNCS("GPIO29")),
++	AK3918_PIN(AK3918_PIN_DATA(30, 1, 28, 0, 30),
++		   AK3918_FUNCS("GPIO30", "CSI1_SCLK", "PWM0")),
++	AK3918_PIN(AK3918_PIN_DATA(31, 1, 30, 0, 31),
++		   AK3918_FUNCS("GPIO31", "SD0_D2", "JTAG0_TDI", "EMMC_D3",
++				"SD1_D1", "JTAG1_TDI")),
++	AK3918_PIN(AK3918_PIN_DATA(32, 2, 0, 1, 0),
++		   AK3918_FUNCS("GPIO32", "SD0_D3", "JTAG0_RSTN", "EMMC_D0",
++				"SD1_D0", "JTAG1_RSTN")),
++	AK3918_PIN(AK3918_PIN_DATA(33, 2, 2, 1, 1),
++		   AK3918_FUNCS("GPIO33", "SD0_CMD", "EMMC_CMD", "SD1_CMD")),
++	AK3918_PIN(AK3918_PIN_DATA(34, 2, 4, 1, 2),
++		   AK3918_FUNCS("GPIO34", "SD0_MCLK", "JTAG0_TCK", "EMMC_MCLK",
++				"SD1_MCLK", "JTAG1_TCK")),
++	AK3918_PIN(AK3918_PIN_DATA(35, 2, 6, 1, 3),
++		   AK3918_FUNCS("GPIO35", "SD0_D0", "JTAG0_TMS", "EMMC_D1",
++				"SD1_D3", "JTAG1_TMS")),
++	AK3918_PIN(AK3918_PIN_DATA(36, 2, 8, 1, 4),
++		   AK3918_FUNCS("GPIO36", "SD0_D1", "JTAG0_TDO", "EMMC_D2",
++				"SD1_D2", "JTAG1_TDO")),
++	AK3918_PIN(AK3918_PIN_DATA(37, 2, 10, 1, 5),
++		   AK3918_FUNCS("GPIO37", "PWM_CSI3", "UART1_MX1")),
++	AK3918_PIN(AK3918_PIN_DATA(38, 2, 12, 1, 6), AK3918_FUNCS("GPIO38")),
++	AK3918_PIN(AK3918_PIN_DATA(39, 2, 14, 1, 7), AK3918_FUNCS("GPIO39")),
++	AK3918_PIN(AK3918_PIN_DATA(40, 2, 16, 1, 8), AK3918_FUNCS("GPIO40")),
++	AK3918_PIN(AK3918_PIN_DATA(41, 2, 18, 1, 9), AK3918_FUNCS("GPIO41")),
++	AK3918_PIN(AK3918_PIN_DATA(42, 2, 20, 1, 10),
++		   AK3918_FUNCS("GPIO42", "EMMC_D3", "SPI0_WP")),
++	AK3918_PIN(AK3918_PIN_DATA(43, 2, 22, 1, 11),
++		   AK3918_FUNCS("GPIO43", "EMMC_D0", "SPI0_DIN")),
++	AK3918_PIN(AK3918_PIN_DATA(44, 2, 24, 1, 12),
++		   AK3918_FUNCS("GPIO44", "EMMC_D1", "SPI0_CS")),
++	AK3918_PIN(AK3918_PIN_DATA(45, 2, 26, 1, 13),
++		   AK3918_FUNCS("GPIO45", "EMMC_D2", "SPI0_HOLD")),
++	AK3918_PIN(AK3918_PIN_DATA(46, 2, 28, 1, 14),
++		   AK3918_FUNCS("GPIO46", "EMMC_MCLK", "SPI0_CLK")),
++	AK3918_PIN(AK3918_PIN_DATA(47, 2, 30, 1, 15),
++		   AK3918_FUNCS("GPIO47", "EMMC_CMD", "SPI0_DOUT")),
++	AK3918_PIN(AK3918_PIN_DATA(48, 3, 0, 1, 16),
++		   AK3918_FUNCS("GPIO48", "PWM0", "UART1_TXD", "TWI1_SCL")),
++	AK3918_PIN(AK3918_PIN_DATA(49, 3, 2, 1, 17),
++		   AK3918_FUNCS("GPIO49", "PWM1", "UART1_RXD", "TWI1_SDA")),
++	AK3918_PIN(AK3918_PIN_DATA(50, 3, 4, 1, 18),
++		   AK3918_FUNCS("GPIO50", "", "", "SWITCH1_SEL", "PWM_CSI1")),
++	AK3918_PIN(AK3918_PIN_DATA(51, 3, 6, 1, 19),
++		   AK3918_FUNCS("GPIO51", "UART0_TXD")),
++	AK3918_PIN(AK3918_PIN_DATA(52, 3, 8, 1, 20),
++		   AK3918_FUNCS("GPIO52", "UART0_RXD")),
++	AK3918_PIN(AK3918_PIN_DATA(53, 3, 10, 1, 21),
++		   AK3918_FUNCS("GPIO53", "PWM_CSI0", "CSI2_SCLK")),
++	AK3918_PIN(AK3918_PIN_DATA(54, 3, 12, 1, 22),
++		   AK3918_FUNCS("GPIO54", "PWM_CSI1", "CSI3_SCLK")),
++	AK3918_PIN(AK3918_PIN_DATA(55, 3, 14, 1, 23),
++		   AK3918_FUNCS("GPIO55", "SPI2_CS0", "UART2_RXD", "PWM3",
++				"SWITCH0_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(56, 3, 16, 1, 24),
++		   AK3918_FUNCS("GPIO56", "SPI2_CLK", "UART2_TXD", "PWM4",
++				"SWITCH1_SEL")),
++	AK3918_PIN(AK3918_PIN_DATA(57, 3, 18, 1, 25),
++		   AK3918_FUNCS("GPIO57", "SPI2_DIN", "UART2_MX0", "TWI1_SCL")),
++	AK3918_PIN(AK3918_PIN_DATA(58, 3, 20, 1, 26),
++		   AK3918_FUNCS("GPIO58", "SPI2_CS1", "UART2_MX1", "TWI1_SDA",
++				"SD1_CMD", "SPI2_D3")),
++	AK3918_PIN(AK3918_PIN_DATA(59, 3, 22, 1, 27),
++		   AK3918_FUNCS("GPIO59", "SPI2_DOUT", "PWM1", "PWM_CSI2", "",
++				"SPI2_CLK")),
++	AK3918_PIN(AK3918_PIN_DATA(60, 3, 24, 1, 28), AK3918_FUNCS("GPIO60")),
++	AK3918_PIN(AK3918_PIN_DATA(61, 3, 26, 1, 29), AK3918_FUNCS("GPIO61")),
++	AK3918_PIN(AK3918_PIN_DATA(62, 3, 28, 1, 30), AK3918_FUNCS("GPIO62")),
++	AK3918_PIN(AK3918_PIN_DATA(63, 3, 30, 1, 31), AK3918_FUNCS("GPIO63")),
++	AK3918_PIN(AK3918_PIN_DATA(64, 4, 0, 2, 0), AK3918_FUNCS("GPIO64")),
++	AK3918_PIN(AK3918_PIN_DATA(65, 4, 2, 2, 1),
++		   AK3918_FUNCS("GPIO65", "SPI2_CS0", "JTAG0_RSTN", "UART2_RXD",
++				"", "SD1_MCLK", "JTAG1_RSTN")),
++	AK3918_PIN(AK3918_PIN_DATA(66, 4, 4, 2, 2),
++		   AK3918_FUNCS("GPIO66", "SPI2_CLK", "JTAG0_TCK", "UART2_TXD",
++				"", "SD1_D2", "JTAG1_TCK")),
++	AK3918_PIN(AK3918_PIN_DATA(67, 4, 6, 2, 3),
++		   AK3918_FUNCS("GPIO67", "SPI2_DIN", "JTAG0_TMS", "PWM2",
++				"UART2_MX0", "JTAG1_TMS", "SD1_D3")),
++	AK3918_PIN(AK3918_PIN_DATA(68, 4, 8, 2, 4),
++		   AK3918_FUNCS("GPIO68", "SPI2_CS1", "JTAG0_TDI", "", "PWM3",
++				"JTAG1_TDI", "SD1_D0", "SPI2_D2")),
++	AK3918_PIN(AK3918_PIN_DATA(69, 4, 10, 2, 5),
++		   AK3918_FUNCS("GPIO69", "SPI2_DOUT", "JTAG0_TDO", "UART2_MX1",
++				"", "SD1_D1", "JTAG1_TDO")),
++	AK3918_PIN(AK3918_PIN_DATA(70, 4, 12, 2, 6),
++		   AK3918_FUNCS("GPIO70", "AIN1")),
++	AK3918_PIN(AK3918_PIN_DATA(71, 4, 14, 2, 7),
++		   AK3918_FUNCS("GPIO71", "AIN0")),
++	AK3918_PIN(AK3918_PIN_DATA(72, 4, 16, 2, 8),
++		   AK3918_FUNCS("GPIO72", "MIPI_RX_L4P")),
++	AK3918_PIN(AK3918_PIN_DATA(73, 4, 18, 2, 9),
++		   AK3918_FUNCS("GPIO73", "MIPI_RX_L4N")),
++	AK3918_PIN(AK3918_PIN_DATA(74, 4, 20, 2, 10),
++		   AK3918_FUNCS("GPIO74", "MIPI_RX_L5P")),
++	AK3918_PIN(AK3918_PIN_DATA(75, 4, 22, 2, 11),
++		   AK3918_FUNCS("GPIO75", "MIPI_RX_L5N")),
++	AK3918_PIN(AK3918_PIN_DATA(76, 4, 24, 2, 12), AK3918_FUNCS("GPIO76")),
++	AK3918_PIN(AK3918_PIN_DATA(77, 4, 26, 2, 13), AK3918_FUNCS("GPIO77")),
++	AK3918_PIN(AK3918_PIN_DATA(78, 4, 28, 2, 14),
++		   AK3918_FUNCS("GPIO78", "MIPI_RX_L1P", "CSI_D10")),
++	AK3918_PIN(AK3918_PIN_DATA(79, 4, 30, 2, 15),
++		   AK3918_FUNCS("GPIO79", "MIPI_RX_L1N", "CSI_D11")),
++	AK3918_PIN(AK3918_PIN_DATA(80, 5, 0, 2, 16),
++		   AK3918_FUNCS("PWR_SEQ", "GPIO80")),
++	AK3918_PIN(AK3918_PIN_DATA(81, 5, 2, 2, 17),
++		   AK3918_FUNCS("PWR_WAKEUP", "GPIO81")),
++	AK3918_PIN(AK3918_PIN_DATA(82, 5, 4, 2, 18), AK3918_FUNCS("GPIO82")),
++	AK3918_PIN(AK3918_PIN_DATA(83, 5, 6, 2, 19), AK3918_FUNCS("GPIO83")),
++	AK3918_PIN(AK3918_PIN_DATA(84, 5, 8, 2, 20), AK3918_FUNCS("GPIO84")),
++	AK3918_PIN(AK3918_PIN_DATA(85, 5, 10, 2, 21), AK3918_FUNCS("GPIO85")),
++	AK3918_PIN(AK3918_PIN_DATA(86, 5, 12, 2, 22), AK3918_FUNCS("GPIO86")),
++	AK3918_PIN(AK3918_PIN_DATA(87, 5, 14, 2, 23), AK3918_FUNCS("GPIO87")),
++	AK3918_PIN(AK3918_PIN_DATA(88, 5, 16, 2, 24), AK3918_FUNCS("GPIO88")),
++	AK3918_PIN(AK3918_PIN_DATA(89, 5, 18, 2, 25), AK3918_FUNCS("GPIO89")),
++	AK3918_PIN(AK3918_PIN_DATA(90, 5, 20, 2, 26), AK3918_FUNCS("GPIO90")),
++	AK3918_PIN(AK3918_PIN_DATA(91, 5, 22, 2, 27), AK3918_FUNCS("GPIO91")),
++	AK3918_PIN(AK3918_PIN_DATA(92, 5, 24, 2, 28), AK3918_FUNCS("GPIO92")),
++	AK3918_PIN(AK3918_PIN_DATA(93, 5, 26, 2, 29), AK3918_FUNCS("GPIO93")),
++	AK3918_PIN(AK3918_PIN_DATA(94, 5, 28, 2, 30), AK3918_FUNCS("GPIO94")),
++	AK3918_PIN(AK3918_PIN_DATA(95, 5, 30, 2, 31), AK3918_FUNCS("GPIO95")),
++	AK3918_PIN(AK3918_PIN_DATA(96, 6, 0, 3, 0), AK3918_FUNCS("GPIO96")),
++	AK3918_PIN(AK3918_PIN_DATA(97, 6, 2, 3, 1), AK3918_FUNCS("GPIO97")),
++	AK3918_PIN(AK3918_PIN_DATA(98, 6, 4, 3, 2),
++		   AK3918_FUNCS("GPIO98", "SWITCH0_SEL", "PWM_CSI1",
++				"UART1_MX0")),
++	AK3918_PIN(AK3918_PIN_DATA(99, 6, 6, 3, 3),
++		   AK3918_FUNCS("GPIO99", "MIPI_RX_L0P", "CSI_D7")),
++	AK3918_PIN(AK3918_PIN_DATA(100, 6, 8, 3, 4),
++		   AK3918_FUNCS("GPIO100", "MIPI_RX_L0N", "CSI_CLK")),
++	AK3918_PIN(AK3918_PIN_DATA(101, 6, 10, 3, 5),
++		   AK3918_FUNCS("GPIO101", "MIPI_RX_L2P", "CSI_D9")),
++	AK3918_PIN(AK3918_PIN_DATA(102, 6, 12, 3, 6),
++		   AK3918_FUNCS("GPIO102", "MIPI_RX_L2N", "CSI_D8")),
++	AK3918_PIN(AK3918_PIN_DATA(103, 6, 14, 3, 7),
++		   AK3918_FUNCS("GPIO103", "MIPI_RX_L3P")),
++	AK3918_PIN(AK3918_PIN_DATA(104, 6, 16, 3, 8),
++		   AK3918_FUNCS("GPIO104", "MIPI_RX_L3N")),
++};
++
++static const struct ak3918_pinctrl_desc ak3918_av130_pinctrl_data = {
++	.pins = ak3918_av130_pins,
++	.npins = ARRAY_SIZE(ak3918_av130_pins),
++};
++
++static const struct of_device_id ak3918_av130_pinctrl_match[] = {
++	{ .compatible = "anyka,ak3918av130-pinctrl",
++	  .data = &ak3918_av130_pinctrl_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_av130_pinctrl_match);
++
++static struct platform_driver ak3918_av130_pinctrl_driver = {
++	.probe = ak3918_pinctrl_probe,
++	.driver = {
++		.name = "pinctrl-ak3918-av130",
++		.of_match_table = ak3918_av130_pinctrl_match,
++	},
++};
++builtin_platform_driver(ak3918_av130_pinctrl_driver);
++
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918 AV130 pinctrl");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pinctrl/anyka/pinctrl-ak3918.c b/drivers/pinctrl/anyka/pinctrl-ak3918.c
+new file mode 100644
+index 000000000..5031d70c2
+--- /dev/null
++++ b/drivers/pinctrl/anyka/pinctrl-ak3918.c
+@@ -0,0 +1,687 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Anyka AK3918 pinmux and generic pinconf support. */
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/gpio/driver.h>
++#include <linux/pinctrl/machine.h>
++#include <linux/pinctrl/pinconf.h>
++#include <linux/pinctrl/pinconf-generic.h>
++#include <linux/pinctrl/pinctrl.h>
++#include <linux/pinctrl/pinmux.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "../pinconf.h"
++#include "pinctrl-ak3918.h"
++
++#define AK3918_GPIO_BASE	0x00
++#define AK3918_GPIO_OUT		0x14
++#define AK3918_GPIO_IN		0x28
++#define AK3918_SHAREPIN_BASE	0x178
++#define AK3918_INPUT_EN_BASE	0x1c0
++#define AK3918_DRIVE_BASE	0x1a4
++#define AK3918_SLEW_BASE	0x1d0
++#define AK3918_SCHMITT_BASE	0x284
++#define AK3918_PULL_EN_BASE	0x264
++#define AK3918_PULL_SEL_BASE	0x274
++
++struct ak3918_group {
++	const char *name;
++	unsigned int *pins;
++	unsigned int npins;
++};
++
++struct ak3918_pinctrl {
++	struct device *dev;
++	const struct ak3918_pinctrl_desc *desc;
++	void __iomem *base;
++	void __iomem *gpio_base;
++	struct pinctrl_dev *pctldev;
++	struct gpio_chip gc;
++	struct pinctrl_pin_desc *pins;
++	struct ak3918_group *groups;
++	const char **group_names;
++	unsigned int ngroups;
++	const char **functions;
++	unsigned int nfunctions;
++};
++
++static inline unsigned int ak3918_gpio_bank(unsigned int offset)
++{
++	return offset / 32;
++}
++
++static inline u32 ak3918_gpio_mask(unsigned int offset)
++{
++	return BIT(offset % 32);
++}
++
++static const struct ak3918_pin_data *
++ak3918_pin_lookup(struct ak3918_pinctrl *pctl, unsigned int pin)
++{
++	/* The SoC-specific table is the authoritative mux/pad description. */
++	unsigned int i;
++
++	for (i = 0; i < pctl->desc->npins; i++)
++		if (pctl->desc->pins[i].pin == pin)
++			return &pctl->desc->pins[i];
++	return NULL;
++}
++
++static int ak3918_function_index(struct ak3918_pinctrl *pctl,
++				 const char *function)
++{
++	unsigned int i;
++
++	/* The first probe pass only counts unique entries, before allocation. */
++	if (!pctl->functions)
++		return -EINVAL;
++	for (i = 0; i < pctl->nfunctions; i++)
++		if (!strcmp(pctl->functions[i], function))
++			return i;
++	return -EINVAL;
++}
++
++static bool ak3918_function_is_known(struct ak3918_pinctrl *pctl,
++				     const char *function)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < pctl->desc->npins; i++)
++		for (j = 0; j < pctl->desc->pins[i].nfunctions; j++)
++			if (pctl->desc->pins[i].functions[j].name[0] &&
++			    !strcmp(pctl->desc->pins[i].functions[j].name, function))
++				return true;
++	return false;
++}
++
++static void ak3918_update(void __iomem *base, unsigned int reg, u32 mask,
++			  bool set)
++{
++	u32 val = readl_relaxed(base + reg);
++
++	if (set)
++		val |= mask;
++	else
++		val &= ~mask;
++	writel_relaxed(val, base + reg);
++}
++
++static int ak3918_mux_value(struct ak3918_pinctrl *pctl,
++			    const char *function, unsigned int pin)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < pctl->desc->npins; i++) {
++		const struct ak3918_pin_data *data = &pctl->desc->pins[i];
++
++		if (data->pin != pin)
++			continue;
++		for (j = 0; j < data->nfunctions; j++)
++			if (data->functions[j].name[0] &&
++			    !strcmp(data->functions[j].name, function))
++				return data->functions[j].mux;
++	}
++	return -EINVAL;
++}
++
++static int ak3918_gpio_direction_input(struct gpio_chip *gc,
++				       unsigned int offset)
++{
++	struct ak3918_pinctrl *pctl = gpiochip_get_data(gc);
++	u32 val;
++
++	if (offset >= pctl->desc->npins)
++		return -EINVAL;
++	val = readl_relaxed(pctl->gpio_base + AK3918_GPIO_BASE +
++				    ak3918_gpio_bank(offset) * 4);
++	val &= ~ak3918_gpio_mask(offset);
++	writel_relaxed(val, pctl->gpio_base + AK3918_GPIO_BASE +
++			       ak3918_gpio_bank(offset) * 4);
++	return 0;
++}
++
++static int ak3918_gpio_direction_output(struct gpio_chip *gc,
++					unsigned int offset, int value)
++{
++	struct ak3918_pinctrl *pctl = gpiochip_get_data(gc);
++	u32 val;
++
++	if (offset >= pctl->desc->npins)
++		return -EINVAL;
++	ak3918_update(pctl->gpio_base,
++		      AK3918_GPIO_OUT + ak3918_gpio_bank(offset) * 4,
++		      ak3918_gpio_mask(offset), value);
++	val = readl_relaxed(pctl->gpio_base + AK3918_GPIO_BASE +
++				    ak3918_gpio_bank(offset) * 4);
++	val |= ak3918_gpio_mask(offset);
++	writel_relaxed(val, pctl->gpio_base + AK3918_GPIO_BASE +
++			       ak3918_gpio_bank(offset) * 4);
++	return 0;
++}
++
++static int ak3918_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct ak3918_pinctrl *pctl = gpiochip_get_data(gc);
++
++	if (offset >= pctl->desc->npins)
++		return -EINVAL;
++	return !!(readl_relaxed(pctl->gpio_base + AK3918_GPIO_IN +
++				ak3918_gpio_bank(offset) * 4) &
++			  ak3918_gpio_mask(offset));
++}
++
++static int ak3918_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
++{
++	struct ak3918_pinctrl *pctl = gpiochip_get_data(gc);
++
++	if (offset >= pctl->desc->npins)
++		return -EINVAL;
++	ak3918_update(pctl->gpio_base,
++		      AK3918_GPIO_OUT + ak3918_gpio_bank(offset) * 4,
++		      ak3918_gpio_mask(offset), value);
++	return 0;
++}
++
++static int ak3918_set_pin_mux(struct ak3918_pinctrl *pctl, unsigned int pin,
++			      unsigned int pinfunc)
++{
++	const struct ak3918_pin_data *data = ak3918_pin_lookup(pctl, pin);
++	unsigned int reg, shift;
++	u32 val;
++
++	if (!data)
++		return -EINVAL;
++
++	reg = AK3918_SHAREPIN_BASE + (pin / 10) * 4;
++	shift = (pin % 10) * 3;
++	val = readl_relaxed(pctl->base + reg);
++	val &= ~(0x7U << shift);
++	val |= pinfunc << shift;
++	writel_relaxed(val, pctl->base + reg);
++
++	/* Keep the pin readable while a peripheral drives its signal. */
++	reg = AK3918_INPUT_EN_BASE + data->pad.input_bank * 4;
++	val = readl_relaxed(pctl->base + reg);
++	val |= BIT(data->pad.input_bit);
++	writel_relaxed(val, pctl->base + reg);
++	return 0;
++}
++
++static void ak3918_apply_pad_defaults(struct ak3918_pinctrl *pctl,
++				      unsigned int pin)
++{
++	const struct ak3918_pin_data *data = ak3918_pin_lookup(pctl, pin);
++	u32 val;
++
++	if (!data)
++		return;
++
++	/* AV130 reset defaults: 2 mA drive, slow slew, Schmitt disabled. */
++	val = readl_relaxed(pctl->base + AK3918_DRIVE_BASE +
++			    data->pad.drive_bank * 4);
++	val &= ~(0x3U << data->pad.drive_shift);
++	writel_relaxed(val, pctl->base + AK3918_DRIVE_BASE +
++		       data->pad.drive_bank * 4);
++	val = readl_relaxed(pctl->base + AK3918_SLEW_BASE +
++			    data->pad.input_bank * 4);
++	val |= BIT(data->pad.input_bit);
++	writel_relaxed(val, pctl->base + AK3918_SLEW_BASE +
++		       data->pad.input_bank * 4);
++	val = readl_relaxed(pctl->base + AK3918_SCHMITT_BASE +
++			    data->pad.input_bank * 4);
++	val &= ~BIT(data->pad.input_bit);
++	writel_relaxed(val, pctl->base + AK3918_SCHMITT_BASE +
++		       data->pad.input_bank * 4);
++}
++
++static int ak3918_set_mux(struct pinctrl_dev *pctldev, unsigned int func,
++			  unsigned int group)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	struct ak3918_group *grp = &pctl->groups[group];
++	const char *function;
++	unsigned int i;
++
++	if (func >= pctl->nfunctions)
++		return -EINVAL;
++	function = pctl->functions[func];
++
++	for (i = 0; i < grp->npins; i++) {
++		unsigned int pin = grp->pins[i];
++		int pinfunc = ak3918_mux_value(pctl, function, pin);
++
++		if (pinfunc < 0 || ak3918_set_pin_mux(pctl, pin, pinfunc))
++			return -EINVAL;
++		ak3918_apply_pad_defaults(pctl, pin);
++	}
++	dev_info(pctl->dev,
++		 "mux group=%s function=%s sharepin178=%08x\n", grp->name,
++		 function,
++		 readl_relaxed(pctl->base + AK3918_SHAREPIN_BASE));
++	return 0;
++}
++
++static int ak3918_gpio_request_enable(struct pinctrl_dev *pctldev,
++				      struct pinctrl_gpio_range *range,
++				      unsigned int offset)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	char gpio_name[sizeof("GPIO104")];
++	int pinfunc;
++
++	if (offset >= pctl->desc->npins)
++		return -EINVAL;
++
++	snprintf(gpio_name, sizeof(gpio_name), "GPIO%u", offset);
++	pinfunc = ak3918_mux_value(pctl, gpio_name, offset);
++	if (pinfunc < 0)
++		return pinfunc;
++	return ak3918_set_pin_mux(pctl, offset, pinfunc);
++}
++
++static int ak3918_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
++			      unsigned long *configs, unsigned int nconfs)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	const struct ak3918_pin_data *data = ak3918_pin_lookup(pctl, pin);
++	unsigned int bank = pin / 32, bit = pin % 32, i;
++	unsigned int drive_bank, drive, strength;
++	u32 val;
++
++	if (pin >= pctl->desc->npins || !data)
++		return -EINVAL;
++	for (i = 0; i < nconfs; i++) {
++		switch (pinconf_to_config_param(configs[i])) {
++		case PIN_CONFIG_BIAS_DISABLE:
++			ak3918_update(pctl->base, AK3918_PULL_EN_BASE + bank * 4,
++				      BIT(bit), false);
++			break;
++		case PIN_CONFIG_BIAS_PULL_UP:
++			ak3918_update(pctl->base, AK3918_PULL_SEL_BASE + bank * 4,
++				      BIT(bit), true);
++			ak3918_update(pctl->base, AK3918_PULL_EN_BASE + bank * 4,
++				      BIT(bit), true);
++			break;
++		case PIN_CONFIG_BIAS_PULL_DOWN:
++			ak3918_update(pctl->base, AK3918_PULL_SEL_BASE + bank * 4,
++				      BIT(bit), false);
++			ak3918_update(pctl->base, AK3918_PULL_EN_BASE + bank * 4,
++				      BIT(bit), true);
++			break;
++		case PIN_CONFIG_DRIVE_STRENGTH:
++			/* Generic pinconf uses mA; AV130 encodes 2/4/8/12 mA as 0..3. */
++			switch (pinconf_to_config_argument(configs[i])) {
++			case 2:
++				strength = 0;
++				break;
++			case 4:
++				strength = 1;
++				break;
++			case 8:
++				strength = 2;
++				break;
++			case 12:
++				strength = 3;
++				break;
++			default: return -EINVAL;
++			}
++			drive_bank = data->pad.drive_bank;
++			drive = data->pad.drive_shift;
++			val = readl_relaxed(pctl->base + AK3918_DRIVE_BASE +
++					    drive_bank * 4);
++			val &= ~(0x3U << drive);
++			val |= strength << drive;
++			writel_relaxed(val, pctl->base + AK3918_DRIVE_BASE +
++				       drive_bank * 4);
++			break;
++		case PIN_CONFIG_SLEW_RATE:
++			/* 0 is slow (bit set), 1 is fast (bit cleared) on AV130. */
++			if (pinconf_to_config_argument(configs[i]) > 1)
++				return -EINVAL;
++			val = readl_relaxed(pctl->base + AK3918_SLEW_BASE +
++					    data->pad.input_bank * 4);
++			if (pinconf_to_config_argument(configs[i]))
++				val &= ~BIT(data->pad.input_bit);
++			else
++				val |= BIT(data->pad.input_bit);
++			writel_relaxed(val, pctl->base + AK3918_SLEW_BASE +
++				       data->pad.input_bank * 4);
++			break;
++		case PIN_CONFIG_INPUT_SCHMITT_ENABLE:
++			if (pinconf_to_config_argument(configs[i]) > 1)
++				return -EINVAL;
++			val = readl_relaxed(pctl->base + AK3918_SCHMITT_BASE +
++					    data->pad.input_bank * 4);
++			if (pinconf_to_config_argument(configs[i]))
++				val |= BIT(data->pad.input_bit);
++			else
++				val &= ~BIT(data->pad.input_bit);
++			writel_relaxed(val, pctl->base + AK3918_SCHMITT_BASE +
++				       data->pad.input_bank * 4);
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static int ak3918_pinconf_group_set(struct pinctrl_dev *pctldev,
++				    unsigned int group, unsigned long *configs,
++				    unsigned int nconfs)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	struct ak3918_group *grp = &pctl->groups[group];
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < grp->npins; i++) {
++		ret = ak3918_pinconf_set(pctldev, grp->pins[i], configs, nconfs);
++		if (ret)
++			return ret;
++	}
++	dev_info(pctl->dev,
++		 "bias group=%s pull-en=%08x pull-sel=%08x\n", grp->name,
++		 readl_relaxed(pctl->base + AK3918_PULL_EN_BASE),
++		 readl_relaxed(pctl->base + AK3918_PULL_SEL_BASE));
++	return 0;
++}
++
++static const struct pinconf_ops ak3918_pinconf_ops = {
++	.is_generic = true,
++	.pin_config_set = ak3918_pinconf_set,
++	.pin_config_group_set = ak3918_pinconf_group_set,
++};
++
++static int ak3918_get_groups_count(struct pinctrl_dev *pctldev)
++{
++	return ((struct ak3918_pinctrl *)pinctrl_dev_get_drvdata(pctldev))->ngroups;
++}
++
++static const char *ak3918_get_group_name(struct pinctrl_dev *pctldev,
++					 unsigned int selector)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++
++	return pctl->groups[selector].name;
++}
++
++static int ak3918_get_group_pins(struct pinctrl_dev *pctldev,
++				 unsigned int selector, const unsigned int **pins,
++				 unsigned int *num_pins)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++
++	*pins = pctl->groups[selector].pins;
++	*num_pins = pctl->groups[selector].npins;
++	return 0;
++}
++
++static int ak3918_get_functions_count(struct pinctrl_dev *pctldev)
++{
++	return ((struct ak3918_pinctrl *)pinctrl_dev_get_drvdata(pctldev))->nfunctions;
++}
++
++static const char *ak3918_get_function_name(struct pinctrl_dev *pctldev,
++					    unsigned int selector)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++
++	return pctl->functions[selector];
++}
++
++static int ak3918_get_function_groups(struct pinctrl_dev *pctldev,
++				      unsigned int selector,
++				      const char *const **groups,
++				      unsigned int *num_groups)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pctl->nfunctions)
++		return -EINVAL;
++	/* The pinmux core accepts the complete group list for each function. */
++	*groups = pctl->group_names;
++	*num_groups = pctl->ngroups;
++	if (!*num_groups)
++		return -EINVAL;
++	return 0;
++}
++
++static int ak3918_dt_node_to_map(struct pinctrl_dev *pctldev,
++				 struct device_node *np, struct pinctrl_map **map,
++				 unsigned int *num_maps)
++{
++	struct ak3918_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	struct pinctrl_map *maps;
++	unsigned long *configs = NULL;
++	const char *function;
++	unsigned int num_configs = 0;
++	int npins, ret;
++
++	npins = of_property_count_strings(np, "pins");
++	if (npins < 1)
++		return -EINVAL;
++	if (of_property_read_string(np, "function", &function) ||
++	    !ak3918_function_is_known(pctl, function))
++		return -EINVAL;
++	ret = pinconf_generic_parse_dt_config(np, pctldev, &configs,
++					      &num_configs);
++	if (ret)
++		return ret;
++	maps = kcalloc(1 + (num_configs ? 1 : 0), sizeof(*maps), GFP_KERNEL);
++	if (!maps) {
++		kfree(configs);
++		return -ENOMEM;
++	}
++	if (!num_configs) {
++		kfree(configs);
++		configs = NULL;
++	}
++	maps[0].type = PIN_MAP_TYPE_MUX_GROUP;
++	maps[0].data.mux.group = np->name;
++	maps[0].data.mux.function = function;
++	if (num_configs) {
++		maps[1].type = PIN_MAP_TYPE_CONFIGS_GROUP;
++		maps[1].data.configs.group_or_pin = np->name;
++		maps[1].data.configs.configs = configs;
++		maps[1].data.configs.num_configs = num_configs;
++	}
++	*map = maps;
++	*num_maps = 1 + (num_configs ? 1 : 0);
++	return 0;
++}
++
++static void ak3918_dt_free_map(struct pinctrl_dev *pctldev,
++			       struct pinctrl_map *map, unsigned int num_maps)
++{
++	if (num_maps > 1)
++		kfree(map[1].data.configs.configs);
++	kfree(map);
++}
++
++static const struct pinctrl_ops ak3918_pinctrl_ops = {
++	.get_groups_count = ak3918_get_groups_count,
++	.get_group_name = ak3918_get_group_name,
++	.get_group_pins = ak3918_get_group_pins,
++	.dt_node_to_map = ak3918_dt_node_to_map,
++	.dt_free_map = ak3918_dt_free_map,
++};
++
++static const struct pinmux_ops ak3918_pinmux_ops = {
++	.get_functions_count = ak3918_get_functions_count,
++	.get_function_name = ak3918_get_function_name,
++	.get_function_groups = ak3918_get_function_groups,
++	.set_mux = ak3918_set_mux,
++	.gpio_request_enable = ak3918_gpio_request_enable,
++};
++
++int ak3918_pinctrl_probe(struct platform_device *pdev)
++{
++	struct ak3918_pinctrl *pctl;
++	struct pinctrl_desc *desc;
++	struct device_node *child;
++	struct resource *res;
++	struct clk *clk;
++	u32 pin;
++	unsigned int i, n;
++	int ret;
++
++	dev_info(&pdev->dev, "AK3918 pinctrl/GPIO probe\n");
++
++	clk = devm_clk_get_enabled(&pdev->dev, "gpio");
++	if (IS_ERR(clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(clk),
++				     "Failed to enable GPIO clock\n");
++
++	pctl = devm_kzalloc(&pdev->dev, sizeof(*pctl), GFP_KERNEL);
++	if (!pctl)
++		return -ENOMEM;
++	pctl->dev = &pdev->dev;
++	pctl->desc = device_get_match_data(&pdev->dev);
++	if (!pctl->desc)
++		return -EINVAL;
++	/* SYSCTRL is intentionally shared with the clock controller. */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++	pctl->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (IS_ERR(pctl->base))
++		return PTR_ERR(pctl->base);
++	if (!pctl->base)
++		return -ENOMEM;
++	pctl->pins = devm_kcalloc(&pdev->dev, pctl->desc->npins,
++				  sizeof(*pctl->pins), GFP_KERNEL);
++	if (!pctl->pins)
++		return -ENOMEM;
++	for (i = 0; i < pctl->desc->npins; i++) {
++		pctl->pins[i].number = i;
++		pctl->pins[i].name =
++			devm_kasprintf(&pdev->dev, GFP_KERNEL, "gpio%u", i);
++	}
++
++	for_each_available_child_of_node(pdev->dev.of_node, child)
++		pctl->ngroups++;
++	if (!pctl->ngroups)
++		return -EINVAL;
++	for (i = 0; i < pctl->desc->npins; i++) {
++		unsigned int j;
++
++		for (j = 0; j < pctl->desc->pins[i].nfunctions; j++)
++			if (pctl->desc->pins[i].functions[j].name[0] &&
++			    ak3918_function_index(pctl,
++						  pctl->desc->pins[i].functions[j].name) < 0)
++				pctl->nfunctions++;
++	}
++	pctl->functions = devm_kcalloc(&pdev->dev, pctl->nfunctions,
++				       sizeof(*pctl->functions), GFP_KERNEL);
++	if (!pctl->functions)
++		return -ENOMEM;
++	pctl->nfunctions = 0;
++	for (i = 0; i < pctl->desc->npins; i++) {
++		unsigned int j;
++
++		for (j = 0; j < pctl->desc->pins[i].nfunctions; j++) {
++			const char *name = pctl->desc->pins[i].functions[j].name;
++
++			if (!name[0])
++				continue;
++			if (ak3918_function_index(pctl, name) >= 0)
++				continue;
++			pctl->functions[pctl->nfunctions++] = name;
++		}
++	}
++	pctl->groups = devm_kcalloc(&pdev->dev, pctl->ngroups,
++				    sizeof(*pctl->groups), GFP_KERNEL);
++	pctl->group_names = devm_kcalloc(&pdev->dev, pctl->ngroups,
++					 sizeof(*pctl->group_names), GFP_KERNEL);
++	if (!pctl->groups || !pctl->group_names)
++		return -ENOMEM;
++	i = 0;
++	for_each_available_child_of_node(pdev->dev.of_node, child) {
++		pctl->groups[i].name = child->name;
++		pctl->group_names[i] = child->name;
++		n = of_property_count_strings(child, "pins");
++		if (n < 1) {
++			of_node_put(child);
++			return -EINVAL;
++		}
++		pctl->groups[i].npins = n;
++		pctl->groups[i].pins =
++			devm_kcalloc(&pdev->dev, n, sizeof(u32), GFP_KERNEL);
++		if (!pctl->groups[i].pins) {
++			of_node_put(child);
++			return -ENOMEM;
++		}
++		for (n = 0; n < pctl->groups[i].npins; n++) {
++			const char *pin_name;
++
++			if (of_property_read_string_index(child, "pins", n,
++							  &pin_name) ||
++			    strncmp(pin_name, "GPIO", 4) ||
++			    kstrtouint(pin_name + 4, 10, &pin) ||
++			    !ak3918_pin_lookup(pctl, pin)) {
++				of_node_put(child);
++				return -EINVAL;
++			}
++			pctl->groups[i].pins[n] = pin;
++		}
++		i++;
++	}
++
++	desc = devm_kzalloc(&pdev->dev, sizeof(*desc), GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++	desc->name = dev_name(&pdev->dev);
++	desc->owner = THIS_MODULE;
++	desc->pins = pctl->pins;
++	desc->npins = pctl->desc->npins;
++	desc->pctlops = &ak3918_pinctrl_ops;
++	desc->pmxops = &ak3918_pinmux_ops;
++	desc->confops = &ak3918_pinconf_ops;
++	ret = devm_pinctrl_register_and_init(&pdev->dev, desc, pctl,
++					     &pctl->pctldev);
++	if (ret) {
++		return ret;
++	}
++	ret = pinctrl_enable(pctl->pctldev);
++	if (ret)
++		return ret;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return -EINVAL;
++	pctl->gpio_base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(pctl->gpio_base))
++		return PTR_ERR(pctl->gpio_base);
++
++	pctl->gc.label = dev_name(&pdev->dev);
++	pctl->gc.parent = &pdev->dev;
++	pctl->gc.owner = THIS_MODULE;
++	/* Keep the legacy global GPIO numbering used by vendor drivers. */
++	pctl->gc.base = 0;
++	pctl->gc.ngpio = pctl->desc->npins;
++	pctl->gc.fwnode = dev_fwnode(&pdev->dev);
++	pctl->gc.request = gpiochip_generic_request;
++	pctl->gc.free = gpiochip_generic_free;
++	pctl->gc.direction_input = ak3918_gpio_direction_input;
++	pctl->gc.direction_output = ak3918_gpio_direction_output;
++	pctl->gc.get = ak3918_gpio_get;
++	pctl->gc.set = ak3918_gpio_set;
++	pctl->gc.can_sleep = false;
++	ret = devm_gpiochip_add_data(&pdev->dev, &pctl->gc, pctl);
++	if (ret) {
++		dev_err(&pdev->dev, "GPIO provider registration failed: %d\n", ret);
++		return ret;
++	}
++	return gpiochip_add_pin_range(&pctl->gc, dev_name(&pdev->dev),
++				     0, 0, pctl->desc->npins);
++}
++EXPORT_SYMBOL_GPL(ak3918_pinctrl_probe);
++
++MODULE_AUTHOR("CatPlay");
+diff --git a/drivers/pinctrl/anyka/pinctrl-ak3918.h b/drivers/pinctrl/anyka/pinctrl-ak3918.h
+new file mode 100644
+index 000000000..e39f2f2ac
+--- /dev/null
++++ b/drivers/pinctrl/anyka/pinctrl-ak3918.h
+@@ -0,0 +1,69 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __PINCTRL_AK3918_H
++#define __PINCTRL_AK3918_H
++
++#include <linux/types.h>
++
++struct platform_device;
++
++struct ak3918_function {
++	unsigned int mux;
++	const char *name;
++};
++
++struct ak3918_pin_data {
++	unsigned int pin;
++	struct {
++		unsigned int drive_bank;
++		unsigned int drive_shift;
++		unsigned int input_bank;
++		unsigned int input_bit;
++	} pad;
++	const struct ak3918_function *functions;
++	unsigned int nfunctions;
++};
++
++#define AK3918_FUNC(_mux, _name) \
++	{ .mux = (_mux), .name = (_name) }
++#define AK3918_FUNCS_1(_a) \
++	AK3918_FUNC(0, _a)
++#define AK3918_FUNCS_2(_a, _b) \
++	AK3918_FUNC(0, _a), AK3918_FUNC(1, _b)
++#define AK3918_FUNCS_3(_a, _b, _c) \
++	AK3918_FUNC(0, _a), AK3918_FUNC(1, _b), AK3918_FUNC(2, _c)
++#define AK3918_FUNCS_4(_a, _b, _c, _d) \
++	AK3918_FUNC(0, _a), AK3918_FUNC(1, _b), AK3918_FUNC(2, _c), \
++	AK3918_FUNC(3, _d)
++#define AK3918_FUNCS_5(_a, _b, _c, _d, _e) \
++	AK3918_FUNCS_4(_a, _b, _c, _d), AK3918_FUNC(4, _e)
++#define AK3918_FUNCS_6(_a, _b, _c, _d, _e, _f) \
++	AK3918_FUNCS_5(_a, _b, _c, _d, _e), AK3918_FUNC(5, _f)
++#define AK3918_FUNCS_7(_a, _b, _c, _d, _e, _f, _g) \
++	AK3918_FUNCS_6(_a, _b, _c, _d, _e, _f), AK3918_FUNC(6, _g)
++#define AK3918_FUNCS_8(_a, _b, _c, _d, _e, _f, _g, _h) \
++	AK3918_FUNCS_7(_a, _b, _c, _d, _e, _f, _g), AK3918_FUNC(7, _h)
++#define AK3918_FUNCS_PICK(_1, _2, _3, _4, _5, _6, _7, _8, name, ...) name
++#define AK3918_FUNCS(...) \
++	AK3918_FUNCS_PICK(__VA_ARGS__, AK3918_FUNCS_8, AK3918_FUNCS_7, \
++			 AK3918_FUNCS_6, AK3918_FUNCS_5, AK3918_FUNCS_4, \
++			 AK3918_FUNCS_3, AK3918_FUNCS_2, AK3918_FUNCS_1)(__VA_ARGS__)
++#define AK3918_PIN_DATA(_pin, _drive_bank, _drive_shift, _input_bank, \
++			    _input_bit) \
++	.pin = (_pin), .pad = { \
++		.drive_bank = (_drive_bank), .drive_shift = (_drive_shift), \
++		.input_bank = (_input_bank), .input_bit = (_input_bit), \
++	},
++#define AK3918_PIN(_data, ...) \
++	{ _data .functions = (const struct ak3918_function[]){ __VA_ARGS__ }, \
++	  .nfunctions = sizeof((const struct ak3918_function[]){ __VA_ARGS__ }) / \
++			 sizeof(struct ak3918_function) }
++
++struct ak3918_pinctrl_desc {
++	const struct ak3918_pin_data *pins;
++	unsigned int npins;
++};
++
++int ak3918_pinctrl_probe(struct platform_device *pdev);
++
++#endif
+-- 
+2.55.0
