@@ -1,4 +1,4 @@
-use crate::{Hwid, nostd::SmallFd, sign_wic};
+use crate::{Hwid, boot::BootParams, nostd::SmallFd, sign_wic};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FlashLayout {
@@ -238,6 +238,10 @@ impl Flash {
 
     /// Wipe 128KB at offset 0 to softbrick the device (forced USB boot for easier development)
     pub fn softbrick(&self) -> Result<(), &'static str> {
+        if !BootParams::load().fel_reboot_via_softbrick && !Self::is_ultra() {
+            return Err("softbrick is not enabled for this device");
+        }
+
         let buf = [0u8; 131072];
         self.write(0, &buf)
     }

@@ -3,7 +3,7 @@
 use carlinkit_otalib::{
     Flash, Hwid, Radio, SystemUtil,
     boot::{
-        BootUltra,
+        BootParams, BootUltra,
         boot_platform::{Boot, BootPlatform},
         recovery_gadget::RecoveryGadget,
     },
@@ -336,15 +336,27 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             }
         }
         "sb" => {
-            if !Flash::is_ultra() {
-                panic!("Not Ingenic device");
-            }
-
             println!("Performing softbrick");
             flash.softbrick().unwrap();
             println!("Done");
         }
         "usboot" => {
+            if BootParams::load().fel_reboot_via_softbrick {
+                println!("Preparing USB boot via softbrick");
+                flash.softbrick().unwrap();
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_reboot,
+                        libc::LINUX_REBOOT_MAGIC1,
+                        libc::LINUX_REBOOT_MAGIC2,
+                        libc::LINUX_REBOOT_CMD_RESTART,
+                        core::ptr::null::<libc::c_char>(),
+                    );
+                }
+                println!("Normal reboot failed");
+                return 1;
+            }
+
             if Flash::is_ultra() {
                 // Legacy Ingenic firmware
                 println!("Trying legacy reset...");
