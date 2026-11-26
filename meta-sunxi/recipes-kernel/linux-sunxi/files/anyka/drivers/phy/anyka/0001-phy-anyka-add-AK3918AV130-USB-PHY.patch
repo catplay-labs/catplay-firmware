@@ -1,0 +1,474 @@
+Subject: [PATCH] phy: anyka: add AV130 USB PHY with session reset
+
+Upstream-Status: Inappropriate [Anyka board bring-up]
+
+diff --git a/drivers/phy/Kconfig b/drivers/phy/Kconfig
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -170,6 +170,7 @@
+ 
+ source "drivers/phy/allwinner/Kconfig"
+ source "drivers/phy/amlogic/Kconfig"
++source "drivers/phy/anyka/Kconfig"
+ source "drivers/phy/apple/Kconfig"
+ source "drivers/phy/axiado/Kconfig"
+ source "drivers/phy/broadcom/Kconfig"
+diff --git a/drivers/phy/Makefile b/drivers/phy/Makefile
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -22,6 +22,7 @@
+ 
+ obj-$(CONFIG_GENERIC_PHY)		+= allwinner/	\
+ 					   amlogic/	\
++					   anyka/	\
+ 					   apple/	\
+ 					   axiado/	\
+ 					   broadcom/	\
+diff --git a/drivers/phy/anyka/Kconfig b/drivers/phy/anyka/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/drivers/phy/anyka/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config PHY_AK3918AV130_USB
++	tristate "Anyka AK3918AV130 USB PHY"
++	depends on OF && HAS_IOMEM
++	select GENERIC_PHY
++	help
++	  Enable the USB 2.0 PHY found in the Anyka AK3918AV130 SoC.
++
++	  This early bring-up driver accesses the SoC system-control registers
++	  directly. It keeps the USB clock running across power-off and does
++	  not require the Anyka clock or reset-controller drivers.
+diff --git a/drivers/phy/anyka/Makefile b/drivers/phy/anyka/Makefile
+new file mode 100644
+--- /dev/null
++++ b/drivers/phy/anyka/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++
++obj-$(CONFIG_PHY_AK3918AV130_USB)	+= phy-ak3918av130-usb.o
+diff --git a/drivers/phy/anyka/phy-ak3918av130-usb.c b/drivers/phy/anyka/phy-ak3918av130-usb.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/phy/anyka/phy-ak3918av130-usb.c
+@@ -0,0 +1,323 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Anyka AK3918AV130 USB PHY driver
++ *
++ * The common Anyka clock driver now owns the declarative USB gate and its
++ * SDK-compatible reset pulse. The direct MMIO sequence remains deliberately
++ * conservative for the PHY itself because kexec can leave analog USB state
++ * partially initialized.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define AK3918_SYSCTRL_GATE_CTRL		0x1c
++#define AK3918_SYSCTRL_SOFT_RESET	0x20
++#define AK3918_SYSCTRL_USB_CTRL		0x58
++#define AK3918_SYSCTRL_MIN_SIZE		(AK3918_SYSCTRL_USB_CTRL + sizeof(u32))
++
++/* USB is gate/reset line 15 in the vendor clock and reset drivers. */
++#define AK3918_USB_GATE			BIT(15)
++#define AK3918_USB_RESET			BIT(15)
++
++/* USB_CTRL fields used by the vendor UDC and host-controller drivers. */
++#define AK3918_USB_PHY_STATE_MASK	GENMASK(2, 0)
++#define AK3918_USB_PHY_ON		(BIT(3) | BIT(2) | BIT(1))
++#define AK3918_USB_PHY_OFF		BIT(0)
++#define AK3918_USB_ID_CFG_MASK		GENMASK(13, 12)
++#define AK3918_USB_ID_CFG_DEVICE		3
++#define AK3918_USB_ID_CFG_HOST		1
++#define AK3918_USB_PHY_CFG_MASK		GENMASK(11, 6)
++#define AK3918_USB_PHY_CFG_DEVICE	23
++#define AK3918_USB_PHY_CFG_HOST		31
++#define AK3918_USB_ROLE_CFG_MASK		(AK3918_USB_ID_CFG_MASK | \
++					 AK3918_USB_PHY_CFG_MASK)
++#define AK3918_USB_ROLE_CFG(id, phy)	\
++	(FIELD_PREP(AK3918_USB_ID_CFG_MASK, (id)) | \
++	 FIELD_PREP(AK3918_USB_PHY_CFG_MASK, (phy)))
++#define AK3918_USB_ROLE_CFG_DEVICE	AK3918_USB_ROLE_CFG(\
++	AK3918_USB_ID_CFG_DEVICE, AK3918_USB_PHY_CFG_DEVICE)
++#define AK3918_USB_ROLE_CFG_HOST		AK3918_USB_ROLE_CFG(\
++	AK3918_USB_ID_CFG_HOST, AK3918_USB_PHY_CFG_HOST)
++
++/* Analog tuning: begin */
++#define AK3918_SYSCTRL_USB_PHY_CFG0 0x74
++#define AK3918_SYSCTRL_USB_PHY_CFG1 0x78
++#define AK3918_SYSCTRL_USB_PHY_CFG2 0x7c
++#define AK3918_SYSCTRL_TUNING_MIN_SIZE (AK3918_SYSCTRL_USB_PHY_CFG2 + sizeof(u32))
++#define AK3918_USB_TX_SWING       GENMASK(5, 4)
++#define AK3918_USB_SQUELCH_TIME   GENMASK(3, 2)
++#define AK3918_USB_ODT_RESISTOR   GENMASK(25, 24)
++#define AK3918_USB_HSTX_SLEW      GENMASK(28, 26)
++#define AK3918_USB_SQUELCH_LEVEL  GENMASK(15, 13)
++#define AK3918_USB_HSDSC_LEVEL    GENMASK(21, 19)
++#define AK3918_USB_CURRENT_GAIN   GENMASK(2, 0)
++
++/* Order and fields match vendor ak_hcd:set_usb_phy_para(). */
++static const unsigned int ak3918_usb_phy_tune_regs[] = {
++	AK3918_SYSCTRL_USB_PHY_CFG1,
++	AK3918_SYSCTRL_USB_PHY_CFG0,
++	AK3918_SYSCTRL_USB_PHY_CFG2,
++};
++
++static const struct {
++	const char *property;
++	unsigned int reg;
++	u32 mask;
++} ak3918_usb_phy_tuning[] = {
++	{ "anyka,phy-tx-swing",       0, AK3918_USB_TX_SWING },
++	{ "anyka,phy-odt-resistor",   1, AK3918_USB_ODT_RESISTOR },
++	{ "anyka,phy-hstx-slew",      1, AK3918_USB_HSTX_SLEW },
++	{ "anyka,phy-current-gain",   2, AK3918_USB_CURRENT_GAIN },
++	{ "anyka,phy-hsdsc-level",    1, AK3918_USB_HSDSC_LEVEL },
++	{ "anyka,phy-squelch-time",   0, AK3918_USB_SQUELCH_TIME },
++	{ "anyka,phy-squelch-level",  1, AK3918_USB_SQUELCH_LEVEL },
++};
++
++/* Analog tuning: end */
++
++struct ak3918_usb_phy {
++	void __iomem *sysctrl;
++	u32 role_cfg;
++	u32 tune_mask[ARRAY_SIZE(ak3918_usb_phy_tune_regs)];
++	u32 tune_value[ARRAY_SIZE(ak3918_usb_phy_tune_regs)];
++	spinlock_t lock; /* Protects system-controller RMW sequences. */
++};
++
++static u32 ak3918_usb_phy_update_bits(struct ak3918_usb_phy *akphy,
++				      unsigned int offset, u32 mask, u32 value)
++{
++	unsigned long flags;
++	u32 old, new;
++
++	spin_lock_irqsave(&akphy->lock, flags);
++	old = readl(akphy->sysctrl + offset);
++	new = (old & ~mask) | (value & mask);
++	if (new != old) {
++		writel(new, akphy->sysctrl + offset);
++		/* Match the vendor driver's system-controller write flush. */
++		readl(akphy->sysctrl);
++	}
++	spin_unlock_irqrestore(&akphy->lock, flags);
++
++	return new;
++}
++
++static int ak3918_usb_phy_read_tuning(struct device *dev,
++				      struct ak3918_usb_phy *akphy)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ak3918_usb_phy_tuning); i++) {
++		const char *name = ak3918_usb_phy_tuning[i].property;
++		u32 value, mask = ak3918_usb_phy_tuning[i].mask;
++		unsigned int reg = ak3918_usb_phy_tuning[i].reg;
++		unsigned int shift = __ffs(mask);
++		int length, ret;
++
++		/* Missing properties preserve the inherited field, including zero. */
++		if (!of_find_property(dev->of_node, name, &length))
++			continue;
++		if (length != sizeof(value))
++			return dev_err_probe(dev, -EINVAL,
++					     "%s must contain one cell\n", name);
++		ret = of_property_read_u32(dev->of_node, name, &value);
++		if (ret)
++			return dev_err_probe(dev, ret, "cannot read %s\n", name);
++		if (value > (mask >> shift))
++			return dev_err_probe(dev, -ERANGE,
++					     "%s exceeds %u\n", name, mask >> shift);
++		akphy->tune_mask[reg] |= mask;
++		akphy->tune_value[reg] |= value << shift;
++	}
++	return 0;
++}
++
++static void ak3918_usb_phy_apply_tuning(struct ak3918_usb_phy *akphy)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ak3918_usb_phy_tune_regs); i++)
++		if (akphy->tune_mask[i])
++			ak3918_usb_phy_update_bits(akphy, ak3918_usb_phy_tune_regs[i],
++						   akphy->tune_mask[i], akphy->tune_value[i]);
++}
++
++static void ak3918_usb_phy_enable_bus(struct ak3918_usb_phy *akphy)
++{
++	/* A set gate bit disables the clock; a set reset bit asserts reset. */
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_GATE_CTRL,
++				   AK3918_USB_GATE, 0);
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_SOFT_RESET,
++				   AK3918_USB_RESET, 0);
++}
++
++static int ak3918_usb_phy_init(struct phy *phy)
++{
++	struct ak3918_usb_phy *akphy = phy_get_drvdata(phy);
++
++	/* Preserve the inherited vendor UDC/PHY state during marker tests. */
++	ak3918_usb_phy_enable_bus(akphy);
++	return 0;
++}
++
++/* Reset the controller with its register clock enabled and PHY offline. */
++static int ak3918_usb_phy_reset(struct phy *phy)
++{
++	struct ak3918_usb_phy *akphy = phy_get_drvdata(phy);
++
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_SOFT_RESET,
++				   AK3918_USB_RESET, AK3918_USB_RESET);
++	usleep_range(1000, 2000);
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_SOFT_RESET,
++				   AK3918_USB_RESET, 0);
++	ak3918_usb_phy_apply_tuning(akphy);
++
++	return 0;
++}
++
++static int ak3918_usb_phy_power_on(struct phy *phy)
++{
++	struct ak3918_usb_phy *akphy = phy_get_drvdata(phy);
++
++	ak3918_usb_phy_enable_bus(akphy);
++
++	/* Reproduce usbcontroller_enable(1) from the vendor ak_udc module. */
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_USB_CTRL,
++				   AK3918_USB_PHY_STATE_MASK | BIT(3),
++				   AK3918_USB_PHY_ON);
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_USB_CTRL,
++				   AK3918_USB_ROLE_CFG_MASK,
++				   akphy->role_cfg);
++	ak3918_usb_phy_apply_tuning(akphy);
++
++	return 0;
++}
++
++static int ak3918_usb_phy_power_off(struct phy *phy)
++{
++	struct ak3918_usb_phy *akphy = phy_get_drvdata(phy);
++
++	/* Leave the inherited gate/reset state alone for the next kexec test. */
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_USB_CTRL,
++				   AK3918_USB_PHY_STATE_MASK,
++				   AK3918_USB_PHY_OFF);
++
++	return 0;
++}
++
++static int ak3918_usb_phy_set_mode(struct phy *phy, enum phy_mode mode,
++				   int submode)
++{
++	struct ak3918_usb_phy *akphy = phy_get_drvdata(phy);
++	u32 role_cfg;
++
++	switch (mode) {
++	case PHY_MODE_USB_HOST:
++		/* Value used by the vendor Anyka host-controller driver. */
++		role_cfg = AK3918_USB_ROLE_CFG_HOST;
++		break;
++	case PHY_MODE_USB_DEVICE:
++	case PHY_MODE_USB_OTG:
++		/* Value used by the vendor Anyka gadget-controller driver. */
++		role_cfg = AK3918_USB_ROLE_CFG_DEVICE;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	akphy->role_cfg = role_cfg;
++	ak3918_usb_phy_update_bits(akphy, AK3918_SYSCTRL_USB_CTRL,
++				   AK3918_USB_ROLE_CFG_MASK, role_cfg);
++
++	return 0;
++}
++
++static const struct phy_ops ak3918_usb_phy_ops = {
++	.init = ak3918_usb_phy_init,
++	.reset = ak3918_usb_phy_reset,
++	.power_on = ak3918_usb_phy_power_on,
++	.power_off = ak3918_usb_phy_power_off,
++	.set_mode = ak3918_usb_phy_set_mode,
++	.owner = THIS_MODULE,
++};
++
++static int ak3918_usb_phy_probe(struct platform_device *pdev)
++{
++	struct phy_provider *provider;
++	struct ak3918_usb_phy *akphy;
++	struct resource *res;
++	struct phy *phy;
++	int ret;
++
++	akphy = devm_kzalloc(&pdev->dev, sizeof(*akphy), GFP_KERNEL);
++	if (!akphy)
++		return -ENOMEM;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "missing system-controller MMIO resource\n");
++	if (resource_size(res) < AK3918_SYSCTRL_MIN_SIZE)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "system-controller MMIO resource is too small\n");
++
++	akphy->sysctrl = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(akphy->sysctrl))
++		return PTR_ERR(akphy->sysctrl);
++
++	spin_lock_init(&akphy->lock);
++	akphy->role_cfg = AK3918_USB_ROLE_CFG_DEVICE;
++	ret = ak3918_usb_phy_read_tuning(&pdev->dev, akphy);
++	if (ret)
++		return ret;
++	/* Old DTBs without tuning only need the original USB_CTRL window. */
++	if ((akphy->tune_mask[0] || akphy->tune_mask[1] || akphy->tune_mask[2]) &&
++	    resource_size(res) < AK3918_SYSCTRL_TUNING_MIN_SIZE)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "system-controller MMIO is too small for PHY tuning\n");
++
++	phy = devm_phy_create(&pdev->dev, pdev->dev.of_node,
++			      &ak3918_usb_phy_ops);
++	if (IS_ERR(phy))
++		return dev_err_probe(&pdev->dev, PTR_ERR(phy),
++				     "failed to create PHY\n");
++
++	phy_set_drvdata(phy, akphy);
++	platform_set_drvdata(pdev, akphy);
++
++	provider = devm_of_phy_provider_register(&pdev->dev,
++						 of_phy_simple_xlate);
++	if (IS_ERR(provider))
++		return dev_err_probe(&pdev->dev, PTR_ERR(provider),
++				     "failed to register PHY provider\n");
++
++	dev_info(&pdev->dev, "registered USB PHY with optional analog tuning\n");
++	return 0;
++}
++
++static const struct of_device_id ak3918_usb_phy_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-usb-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak3918_usb_phy_of_match);
++
++static struct platform_driver ak3918_usb_phy_driver = {
++	.probe = ak3918_usb_phy_probe,
++	.driver = {
++		.name = "ak3918av130-usb-phy",
++		.of_match_table = ak3918_usb_phy_of_match,
++	},
++};
++module_platform_driver(ak3918_usb_phy_driver);
++
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 USB PHY driver");
++MODULE_LICENSE("GPL");
+diff --git a/Documentation/devicetree/bindings/phy/anyka,ak3918av130-usb-phy.yaml b/Documentation/devicetree/bindings/phy/anyka,ak3918av130-usb-phy.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/phy/anyka,ak3918av130-usb-phy.yaml
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/phy/anyka,ak3918av130-usb-phy.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Anyka AK3918AV130 USB 2.0 PHY
++
++maintainers: []
++
++description: |
++  The PHY is controlled through SYSCTRL. Optional analog tuning properties
++  contain raw trim codes, not physical units. Omitted fields are preserved;
++  a zero value explicitly clears a field. Tuning is restored after USB reset
++  and power-on. The register window must cover SYSCTRL offset 0x7c when any
++  tuning property is present (at least 0x80 bytes from the SYSCTRL base).
++
++properties:
++  compatible:
++    const: anyka,ak3918av130-usb-phy
++
++  reg:
++    maxItems: 1
++
++  "#phy-cells":
++    const: 0
++
++  anyka,phy-tx-swing:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: High-speed transmitter swing trim
++    minimum: 0
++    maximum: 3
++
++  anyka,phy-odt-resistor:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: On-die termination resistor trim
++    minimum: 0
++    maximum: 3
++
++  anyka,phy-hstx-slew:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: High-speed transmitter slew trim
++    minimum: 0
++    maximum: 7
++
++  anyka,phy-current-gain:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: PHY current gain trim
++    minimum: 0
++    maximum: 7
++
++  anyka,phy-hsdsc-level:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: High-speed disconnect detection threshold trim
++    minimum: 0
++    maximum: 7
++
++  anyka,phy-squelch-time:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Receiver squelch timing trim
++    minimum: 0
++    maximum: 3
++
++  anyka,phy-squelch-level:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Receiver squelch threshold trim
++    minimum: 0
++    maximum: 7
++
++required:
++  - compatible
++  - reg
++  - "#phy-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    phy@8000000 {
++        compatible = "anyka,ak3918av130-usb-phy";
++        reg = <0x08000000 0x80>;
++        #phy-cells = <0>;
++        anyka,phy-tx-swing = <3>;
++        anyka,phy-odt-resistor = <2>;
++        anyka,phy-hstx-slew = <0>;
++        anyka,phy-current-gain = <3>;
++        anyka,phy-hsdsc-level = <5>;
++        anyka,phy-squelch-time = <0>;
++        anyka,phy-squelch-level = <0>;
++    };

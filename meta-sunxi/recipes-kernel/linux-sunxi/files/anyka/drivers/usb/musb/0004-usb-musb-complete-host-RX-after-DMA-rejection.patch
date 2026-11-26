@@ -1,0 +1,52 @@
+Subject: [PATCH] usb: musb: complete host RX after DMA rejection
+
+A channel may reject a short packet or an unaligned buffer. The RX helper
+releases it, but the caller must also drop its local DMA pointer so the
+current packet reaches PIO and the URB completes. Otherwise RX stops after
+for example a six-byte iAP2 detect packet. Keep ISO error accounting owned
+by the path which actually transfers the packet.
+
+Upstream-Status: Pending
+
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -1634,12 +1634,10 @@
+ 
+ 		if (iso_err) {
+ 			d_status = -EILSEQ;
+-			urb->error_count++;
+ 		}
+ 		if (rx_count > d->length) {
+ 			if (d_status == 0) {
+ 				d_status = -EOVERFLOW;
+-				urb->error_count++;
+ 			}
+ 			musb_dbg(musb, "** OVERFLOW %d into %d",
+ 				rx_count, d->length);
+@@ -1694,6 +1692,10 @@
+ 	done = dma->channel_program(channel, qh->maxpacket,
+ 				   channel->desired_mode,
+ 				   buf, length);
++
++	if (done && usb_pipeisoc(pipe) &&
++	    urb->iso_frame_desc[qh->iso_idx].status)
++		urb->error_count++;
+ 
+ 	if (!done) {
+ 		dma->channel_release(channel);
+@@ -1931,8 +1933,13 @@
+ 			if (musb_rx_dma_in_inventra_cppi41(c, hw_ep, qh, urb,
+ 							   xfer_len, iso_err))
+ 				goto finish;
+-			else
+-				dev_err(musb->controller, "error: rx_dma failed\n");
++			else {
++				/* The helper released the channel. Consume the same
++				 * packet with PIO, including DMA unmapping below.
++				 */
++				dma = NULL;
++				musb_dbg(musb, "RX%d DMA rejected; using PIO", epnum);
++			}
+ 		}
+ 
+ 		if (!dma) {

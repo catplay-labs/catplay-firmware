@@ -13,4 +13,10 @@ SRC_URI:append = " \
     file://anyka/drivers/spi/0001-spi-add-Anyka-SFC-controller.patch \
     file://drivers/mtd/spi-nor/0001-mtd-spi-nor-add-ZB25VQ128.patch \
     file://anyka/drivers/tty/serial/0001-serial-add-Anyka-AK3918-UART-support.patch \
+    file://anyka/drivers/phy/anyka/0001-phy-anyka-add-AK3918AV130-USB-PHY.patch \
+    file://anyka/drivers/usb/musb/0002-usb-musb-add-synchronous-platform-pull-up-callback.patch \
+    file://anyka/drivers/usb/musb/0003-usb-musb-add-Anyka-AK3918AV130-platform-support.patch \
+    file://anyka/drivers/usb/musb/0004-usb-musb-complete-host-RX-after-DMA-rejection.patch \
+    file://anyka/drivers/usb/gadget/function/0001-usb-gadget-u_serial-enable-late-console-output.patch \
+    file://anyka/drivers/usb/gadget/function/0002-usb-gadget-align-NCM-RX-after-headroom.patch \
 "

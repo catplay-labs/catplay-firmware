@@ -1,0 +1,36 @@
+Subject: [PATCH] usb: gadget: u_serial: enable late console output
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+---
+ drivers/usb/gadget/function/u_serial.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/gadget/function/u_serial.c b/drivers/usb/gadget/function/u_serial.c
+index cdd1dfc66..1c5821ab0 100644
+--- a/drivers/usb/gadget/function/u_serial.c
++++ b/drivers/usb/gadget/function/u_serial.c
+@@ -1044,6 +1044,7 @@ static int gs_console_connect(struct gs_port *port)
+ 	spin_unlock(&cons->lock);
+ 
+ 	pr_debug("ttyGS%d: console connected!\n", port->port_num);
++	pr_emerg("g_serial: ttyGS%d console transport connected\n", port->port_num);
+ 
+ 	schedule_work(&cons->work);
+ 
+@@ -1089,7 +1090,11 @@ static int gs_console_init(struct gs_port *port)
+ 	strscpy(cons->console.name, "ttyGS");
+ 	cons->console.write = gs_console_write;
+ 	cons->console.device = gs_console_device;
+-	cons->console.flags = CON_PRINTBUFFER;
++	/* g_serial is the selected boot console on this UART-less target.
++	 * Keep the backlog and enable output even though the console registers
++	 * after the early command-line console scan.
++	 */
++	cons->console.flags = CON_PRINTBUFFER | CON_ENABLED;
+ 	cons->console.index = port->port_num;
+ 
+ 	INIT_WORK(&cons->work, gs_console_work);
+-- 
+2.55.0
+

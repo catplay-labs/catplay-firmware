@@ -1,0 +1,105 @@
+Subject: [PATCH] usb: gadget: align NCM RX NTBs after existing headroom
+
+Keep NET_IP_ALIGN and reserve padding after it, with allocation space for
+the worst-case padding. Other Ethernet functions retain their alignment.
+No data copy is needed to align the transport buffer.
+
+Upstream-Status: Pending
+
+diff --git a/drivers/usb/gadget/function/u_ether.h b/drivers/usb/gadget/function/u_ether.h
+--- a/drivers/usb/gadget/function/u_ether.h
++++ b/drivers/usb/gadget/function/u_ether.h
+@@ -65,6 +65,8 @@
+ 
+ 	/* hooks for added framing, as needed for RNDIS and EEM. */
+ 	u32				header_len;
++	/* RX transport-buffer alignment after headroom; 0 means no extra padding. */
++	u32				rx_req_align;
+ 	/* NCM requires fixed size bundles */
+ 	bool				is_fixed;
+ 	u32				fixed_out_len;
+diff --git a/drivers/usb/gadget/function/f_ncm.c b/drivers/usb/gadget/function/f_ncm.c
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -1788,6 +1788,8 @@
+ 	ncm->port.ioport = netdev_priv(opts->net);
+ 	mutex_unlock(&opts->lock);
+ 	ncm->port.is_fixed = true;
++	/* Align the NTB itself, after u_ether reserves its normal headroom. */
++	ncm->port.rx_req_align = 4;
+ 	ncm->port.supports_multi_frame = true;
+ 
+ 	ncm->port.func.name = "cdc_network";
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -10,6 +10,7 @@
+ /* #define VERBOSE_DEBUG */
+ 
+ #include <linux/kernel.h>
++#include <linux/align.h>
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+ #include <linux/device.h>
+@@ -142,6 +143,30 @@
+ 
+ static void rx_complete(struct usb_ep *ep, struct usb_request *req);
+ 
++/* RX buffer headroom */
++static struct sk_buff *gether_alloc_rx_skb(struct eth_dev *dev, size_t size,
++					   unsigned int align, gfp_t gfp_flags)
++{
++	struct sk_buff *skb;
++
++	if (unlikely(!is_power_of_2(align)))
++		return NULL;
++	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN + align - 1,
++				 gfp_flags);
++	if (!skb)
++		return NULL;
++
++	/* Keep the existing Ethernet headroom, then align the transport buffer.
++	 * NCM unwrap still owns datagram extraction and IP alignment.
++	 */
++	if (likely(!dev->no_skb_reserve))
++		skb_reserve(skb, NET_IP_ALIGN);
++	skb_reserve(skb, PTR_ALIGN(skb->data, align) - skb->data);
++	return skb;
++}
++
++/* End RX buffer headroom */
++
+ static int
+ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ {
+@@ -151,6 +176,7 @@
+ 	size_t		size = 0;
+ 	struct usb_ep	*out;
+ 	unsigned long	flags;
++	unsigned int	align;
+ 
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 	if (dev->port_usb)
+@@ -186,20 +212,14 @@
+ 
+ 	if (dev->port_usb->is_fixed)
+ 		size = max_t(size_t, size, dev->port_usb->fixed_out_len);
++	align = dev->port_usb->rx_req_align ?: 1;
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+-	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN, gfp_flags);
++	skb = gether_alloc_rx_skb(dev, size, align, gfp_flags);
+ 	if (skb == NULL) {
+ 		DBG(dev, "no rx skb\n");
+ 		goto enomem;
+ 	}
+-
+-	/* Some platforms perform better when IP packets are aligned,
+-	 * but on at least one, checksumming fails otherwise.  Note:
+-	 * RNDIS headers involve variable numbers of LE32 values.
+-	 */
+-	if (likely(!dev->no_skb_reserve))
+-		skb_reserve(skb, NET_IP_ALIGN);
+ 
+ 	req->buf = skb->data;
+ 	req->length = size;
