@@ -19,7 +19,7 @@ SRC_URI = " \
     file://rwnx_cfg80211_init.patch \
 "
 
-FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+FILESEXTRAPATHS:prepend := "${THISDIR}/aic8800:"
 
 SRCREV = "6e076049b719ac2ff7ce5c92786a680407b11cdb"
 

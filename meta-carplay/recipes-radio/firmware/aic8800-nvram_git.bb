@@ -1,5 +1,9 @@
+SUMMARY = "AIC8800 firmware configuration and calibration"
+DESCRIPTION = "Firmware and configuration for AIC8800 tuned for short-range transmission in an in-car environment"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COREBASE}/meta/files/common-licenses/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+
+FILESEXTRAPATHS:prepend := "${THISDIR}/aic8800-nvram:"
 
 SRC_URI += " \
     file://aic_userconfig_8800d80.txt \
