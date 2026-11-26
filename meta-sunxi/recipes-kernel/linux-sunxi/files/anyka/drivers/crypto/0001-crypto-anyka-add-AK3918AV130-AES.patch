@@ -1,0 +1,779 @@
+Subject: [PATCH] crypto: add the AK3918AV130 native AES accelerator
+
+Upstream-Status: Inappropriate [hardware-specific BSP]
+
+Use a serialized private DMA channel with bounded coherent buffers and
+make the five AES modes available to AF_ALG clients on this platform.
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -12,6 +12,17 @@
+ if CRYPTO_HW
+ 
+ source "drivers/crypto/allwinner/Kconfig"
++
++config CRYPTO_DEV_AK3918_AES
++	tristate "Anyka AK3918AV130 AES accelerator"
++	depends on ARCH_ANYKA
++	select CRYPTO_ENGINE
++	select CRYPTO_SKCIPHER
++	help
++	  Use the dedicated AES DMA channel on the AK3918AV130 for ECB, CBC,
++	  CFB, OFB and CTR requests. Scatterlists and partial stream blocks
++	  are staged in bounded coherent buffers. The driver does not share
++	  DMA channels or the L2 reset with other on-chip peripherals.
+ 
+ config CRYPTO_DEV_PADLOCK
+ 	tristate "Support for VIA PadLock ACE"
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_CRYPTO_DEV_AK3918_AES) += ak3918-aes.o
+ obj-$(CONFIG_CRYPTO_DEV_ALLWINNER) += allwinner/
+ obj-$(CONFIG_CRYPTO_DEV_ASPEED) += aspeed/
+ obj-$(CONFIG_CRYPTO_DEV_ATMEL_AES) += atmel-aes.o
+diff --git a/drivers/crypto/ak3918-aes.h b/drivers/crypto/ak3918-aes.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/crypto/ak3918-aes.h
+@@ -0,0 +1,122 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _AK3918_AES_H
++#define _AK3918_AES_H
++
++#define AK_DMA_MAX	4096U
++#define AK_CHANNEL	1
++#define AK_IRQ_DONE	BIT(AK_CHANNEL)
++#define AK_IRQ_DMA	(AK_IRQ_DONE | BIT(AK_CHANNEL + 8) | BIT(AK_CHANNEL + 16))
++
++enum ak_mode {
++	AK_ECB = 0,
++	AK_CBC = 4,
++	AK_CFB = 8,
++	AK_OFB = 12,
++	AK_CTR = 16,
++};
++
++/* One final descriptor, ordinal zero, on the private cipher DMA channel. */
++struct ak_desc {
++	__le32 flags;
++	__le32 length;
++	__le32 src;
++	__le32 dst;
++};
++
++static inline void ak_make_desc(struct ak_desc *d, u32 len, u32 src, u32 dst)
++{
++	d->flags = cpu_to_le32(BIT(31));
++	d->length = cpu_to_le32(BIT(25) | len);
++	d->src = cpu_to_le32(src);
++	d->dst = cpu_to_le32(dst);
++}
++
++static inline int ak_key_code(unsigned int len)
++{
++	switch (len) {
++	case 16:
++		return 0x180;
++	case 24:
++		return 0x200;
++	case 32:
++		return 0x280;
++	default:
++		return -EINVAL;
++	}
++}
++
++#define AK_CTRL_START		BIT(0)
++#define AK_CTRL_DECRYPT		BIT(1)
++#define AK_CTRL_AES_ENGINE	BIT(11)
++/* The exact meaning of bits 13, 16 and 17 is unconfirmed for this IP revision. */
++#define AK_CTRL_INPUT_BIT_SEQ	BIT(13)
++#define AK_CTRL_OUTPUT_BIT_SEQ	BIT(16)
++#define AK_CTRL_IV_BIT_SEQ	BIT(17)
++#define AK_CTRL_DMA		BIT(18)
++
++#define AK_AES_PROFILE (AK_CTRL_IV_BIT_SEQ | AK_CTRL_OUTPUT_BIT_SEQ | \
++			AK_CTRL_INPUT_BIT_SEQ | AK_CTRL_AES_ENGINE)
++
++static inline u32 ak_control(enum ak_mode mode, u32 key_code, bool decrypt)
++{
++	return AK_AES_PROFILE | AK_CTRL_DMA | key_code | mode |
++	       (decrypt ? AK_CTRL_DECRYPT : 0);
++}
++
++static inline bool ak_valid_len(enum ak_mode mode, unsigned int len)
++{
++	return (mode != AK_ECB && mode != AK_CBC) || !(len % AES_BLOCK_SIZE);
++}
++
++static inline unsigned int ak_chunk(unsigned int left)
++{
++	return min(left, AK_DMA_MAX);
++}
++
++static inline unsigned int ak_dma_len(unsigned int count)
++{
++	return ALIGN(count, AES_BLOCK_SIZE);
++}
++
++static inline u32 ak_irq_owned(u32 status)
++{
++	return status & AK_IRQ_DMA;
++}
++
++/*
++ * Source is still intact for in-place CBC/CFB decryption. For OFB the
++ * padded final input XOR output recovers the entire final keystream block.
++ */
++static inline void ak_next_iv(enum ak_mode mode, bool decrypt, u8 *iv,
++			      const u8 *src, const u8 *dst, unsigned int len)
++{
++	unsigned int full = len / AES_BLOCK_SIZE * AES_BLOCK_SIZE;
++	unsigned int padded = ak_dma_len(len);
++	unsigned int carry, i;
++
++	switch (mode) {
++	case AK_ECB:
++		break;
++	case AK_CBC:
++	case AK_CFB:
++		if (full)
++			memcpy(iv, (decrypt ? src : dst) + full - AES_BLOCK_SIZE,
++			       AES_BLOCK_SIZE);
++		break;
++	case AK_OFB:
++		for (i = 0; i < AES_BLOCK_SIZE; i++)
++			iv[i] = src[padded - AES_BLOCK_SIZE + i] ^
++				dst[padded - AES_BLOCK_SIZE + i];
++		break;
++	case AK_CTR:
++		carry = padded / AES_BLOCK_SIZE;
++		for (i = AES_BLOCK_SIZE; i && carry; i--) {
++			carry += iv[i - 1];
++			iv[i - 1] = carry;
++			carry >>= 8;
++		}
++		break;
++	}
++}
++
++#endif
+diff --git a/drivers/crypto/ak3918-aes.c b/drivers/crypto/ak3918-aes.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/crypto/ak3918-aes.c
+@@ -0,0 +1,550 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Anyka AK3918AV130 AES, single private DMA channel. */
++#include <crypto/aes.h>
++#include <crypto/engine.h>
++#include <crypto/internal/skcipher.h>
++#include <crypto/scatterwalk.h>
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/unaligned.h>
++
++#include "ak3918-aes.h"
++
++#define AK_IRQ_STATUS	0x04
++#define AK_IRQ_MASK	0x08
++#define AK_CH_REG(off)	(AK_CHANNEL * 0x100 + (off))
++#define AK_CTRL		AK_CH_REG(0x30)
++#define AK_KEY		AK_CH_REG(0x34)
++#define AK_IV		AK_CH_REG(0x54)
++#define AK_DESC_ADDR	AK_CH_REG(0x70)
++#define AK_TIMEOUT_MS	250
++
++static const struct {
++	const char *name;
++	enum ak_mode mode;
++} ak_modes[] = {
++	{ "ecb", AK_ECB }, { "cbc", AK_CBC }, { "cfb", AK_CFB },
++	{ "ofb", AK_OFB }, { "ctr", AK_CTR },
++};
++
++struct ak_dma {
++	u8 src[AK_DMA_MAX];
++	u8 dst[AK_DMA_MAX];
++	struct ak_desc desc;
++};
++
++struct ak_device;
++struct ak_alg {
++	struct skcipher_engine_alg engine_alg;
++	enum ak_mode mode;
++	spinlock_t lock;	/* Serializes admission with device detachment. */
++	struct ak_device *ak;
++};
++
++struct ak_device {
++	struct device *dev;
++	void __iomem *base;
++	struct reset_control *rst;
++	int irq;
++	struct completion done;
++	struct crypto_engine *engine;
++	struct ak_alg *algs[ARRAY_SIZE(ak_modes)];
++	unsigned int num_algs;
++	struct ak_dma *dma;
++	dma_addr_t dma_addr;
++	/* Only the engine worker, or teardown after it drains, changes these. */
++	bool offline;
++	bool suspended;
++	bool unsafe_dma;
++	atomic_t pending;
++	wait_queue_head_t drained;
++	atomic64_t requests, native, bounce, bytes, errors, timeouts;
++};
++
++struct ak_ctx {
++	u8 key[AES_MAX_KEY_SIZE];
++	unsigned int keylen;
++};
++
++struct ak_req {
++	struct ak_device *ak;
++	bool decrypt;
++};
++
++static struct ak_alg *ak_tfm_alg(struct crypto_skcipher *tfm)
++{
++	return container_of(crypto_skcipher_alg(tfm), struct ak_alg,
++			    engine_alg.base);
++}
++
++static void ak_write_words(struct ak_device *ak, unsigned int reg,
++			   const u8 *buf, unsigned int len)
++{
++	unsigned int i;
++
++	for (i = 0; i < len; i += sizeof(u32))
++		writel(get_unaligned_le32(buf + i), ak->base + reg + i);
++}
++
++static irqreturn_t ak_irq(int irq, void *data)
++{
++	struct ak_device *ak = data;
++	u32 owned = ak_irq_owned(readl(ak->base + AK_IRQ_STATUS));
++
++	if (!owned)
++		return IRQ_NONE;
++	writel(owned, ak->base + AK_IRQ_STATUS);
++	readl(ak->base + AK_IRQ_STATUS);
++	if (owned & AK_IRQ_DONE)
++		complete(&ak->done);
++	return IRQ_HANDLED;
++}
++
++/*
++ * No documented channel abort. Hold the entire private block in reset
++ * before allowing DMA memory to be reused; never reset the shared L2.
++ */
++static int ak_quiesce(struct ak_device *ak)
++{
++	int err;
++
++	/*
++	 * A failed reset leaves the Linux IRQ disabled. Retry only the reset;
++	 * touching a block with unknown reset state or nesting disable_irq()
++	 * would be unsafe.
++	 */
++	if (!ak->offline) {
++		writel(0, ak->base + AK_IRQ_MASK);
++		readl(ak->base + AK_IRQ_MASK);
++		disable_irq(ak->irq);
++	}
++	err = reset_control_assert(ak->rst);
++	synchronize_irq(ak->irq);
++	ak->unsafe_dma = !!err;
++	return err;
++}
++
++static int ak_restart(struct ak_device *ak, int err)
++{
++	if (!err) {
++		usleep_range(1000, 1500);
++		err = reset_control_deassert(ak->rst);
++	}
++	if (err) {
++		ak->offline = true;
++		dev_err(ak->dev, "cipher reset failed (%d), disabling engine\n", err);
++		return err;
++	}
++	writel(0, ak->base + AK_IRQ_MASK);
++	writel(AK_IRQ_DMA, ak->base + AK_IRQ_STATUS);
++	readl(ak->base + AK_IRQ_STATUS);
++	enable_irq(ak->irq);
++	return 0;
++}
++
++static int ak_dma_chunk(struct ak_device *ak, struct ak_ctx *ctx,
++			enum ak_mode mode, bool decrypt, u8 *iv,
++			unsigned int len)
++{
++	struct ak_dma *dma = ak->dma;
++	u32 ctrl = ak_control(mode, ak_key_code(ctx->keylen), decrypt);
++
++	ak_make_desc(&dma->desc, ak_dma_len(len), ak->dma_addr,
++		     ak->dma_addr + offsetof(struct ak_dma, dst));
++	reinit_completion(&ak->done);
++	writel(ctrl, ak->base + AK_CTRL);
++	ak_write_words(ak, AK_KEY, ctx->key, ctx->keylen);
++	if (mode != AK_ECB)
++		ak_write_words(ak, AK_IV, iv, AES_BLOCK_SIZE);
++	writel(ak->dma_addr + offsetof(struct ak_dma, desc), ak->base + AK_DESC_ADDR);
++	writel(AK_IRQ_DMA, ak->base + AK_IRQ_MASK);
++	dma_wmb();
++	writel(ctrl | AK_CTRL_START, ak->base + AK_CTRL);
++	atomic64_inc(&ak->native);
++
++	if (!wait_for_completion_timeout(&ak->done, msecs_to_jiffies(AK_TIMEOUT_MS))) {
++		atomic64_inc(&ak->timeouts);
++		ak_restart(ak, ak_quiesce(ak));
++		return -ETIMEDOUT;
++	}
++	dma_rmb();
++	ak_next_iv(mode, decrypt, iv, dma->src, dma->dst, len);
++	return 0;
++}
++
++static int ak_run(struct ak_device *ak, struct skcipher_request *req)
++{
++	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(req);
++	struct ak_ctx *ctx = crypto_skcipher_ctx(tfm);
++	struct ak_req *rctx = skcipher_request_ctx(req);
++	enum ak_mode mode = ak_tfm_alg(tfm)->mode;
++	struct ak_dma *dma = ak->dma;
++	struct scatter_walk src, dst;
++	u8 iv[AES_BLOCK_SIZE] = {};
++	unsigned int offset = 0, used = 0, i;
++	int err = 0;
++
++	if (ak->offline)
++		return -EIO;
++	if (mode != AK_ECB)
++		memcpy(iv, req->iv, sizeof(iv));
++	scatterwalk_start(&src, req->src);
++	scatterwalk_start(&dst, req->dst);
++	while (offset < req->cryptlen) {
++		unsigned int len = ak_chunk(req->cryptlen - offset);
++		unsigned int wire = ak_dma_len(len);
++
++		used = max(used, wire);
++		memcpy_from_scatterwalk(dma->src, &src, len);
++		memset(dma->src + len, 0, wire - len);
++		atomic64_inc(&ak->bounce);
++		err = ak_dma_chunk(ak, ctx, mode, rctx->decrypt, iv, len);
++		if (err)
++			break;
++		memcpy_to_scatterwalk(&dst, dma->dst, len);
++		atomic64_add(len, &ak->bytes);
++		offset += len;
++	}
++
++	if (!err && mode != AK_ECB)
++		memcpy(req->iv, iv, sizeof(iv));
++	memzero_explicit(iv, sizeof(iv));
++	if (!ak->offline) {
++		for (i = 0; i < AES_MAX_KEY_SIZE; i += sizeof(u32))
++			writel(0, ak->base + AK_KEY + i);
++		for (i = 0; i < AES_BLOCK_SIZE; i += sizeof(u32))
++			writel(0, ak->base + AK_IV + i);
++	}
++	if (!ak->unsafe_dma) {
++		memzero_explicit(dma->src, used);
++		memzero_explicit(dma->dst, used);
++	}
++	return err;
++}
++
++static int ak_crypto_do_one_request(struct crypto_engine *engine, void *areq)
++{
++	struct skcipher_request *req = skcipher_request_cast(areq);
++	struct ak_req *rctx = skcipher_request_ctx(req);
++	struct ak_device *ak = rctx->ak;
++	int err;
++
++	atomic64_inc(&ak->requests);
++	err = ak_run(ak, req);
++	if (err)
++		atomic64_inc(&ak->errors);
++	local_bh_disable();
++	crypto_finalize_skcipher_request(engine, req, err);
++	local_bh_enable();
++	if (atomic_dec_and_test(&ak->pending))
++		wake_up(&ak->drained);
++	return 0;
++}
++
++static int ak_crypt(struct skcipher_request *req, bool decrypt)
++{
++	struct ak_alg *alg = ak_tfm_alg(crypto_skcipher_reqtfm(req));
++	struct ak_req *rctx = skcipher_request_ctx(req);
++	struct ak_device *ak;
++	unsigned long flags;
++	int err = -ENODEV;
++
++	if (!ak_valid_len(alg->mode, req->cryptlen))
++		return -EINVAL;
++	if (!req->cryptlen)
++		return 0;
++
++	spin_lock_irqsave(&alg->lock, flags);
++	ak = alg->ak;
++	if (ak) {
++		rctx->ak = ak;
++		rctx->decrypt = decrypt;
++		atomic_inc(&ak->pending);
++		err = crypto_transfer_skcipher_request_to_engine(ak->engine, req);
++		if (err != -EINPROGRESS && err != -EBUSY)
++			atomic_dec(&ak->pending);
++	}
++	spin_unlock_irqrestore(&alg->lock, flags);
++	return err;
++}
++
++static int ak_encrypt(struct skcipher_request *req)
++{
++	return ak_crypt(req, false);
++}
++
++static int ak_decrypt(struct skcipher_request *req)
++{
++	return ak_crypt(req, true);
++}
++
++static int ak_setkey(struct crypto_skcipher *tfm, const u8 *key, unsigned int len)
++{
++	struct ak_ctx *ctx = crypto_skcipher_ctx(tfm);
++
++	memzero_explicit(ctx, sizeof(*ctx));
++	if (ak_key_code(len) < 0)
++		return -EINVAL;
++	memcpy(ctx->key, key, len);
++	ctx->keylen = len;
++	return 0;
++}
++
++static int ak_init_tfm(struct crypto_skcipher *tfm)
++{
++	crypto_skcipher_set_reqsize(tfm, sizeof(struct ak_req));
++	return 0;
++}
++
++static void ak_exit_tfm(struct crypto_skcipher *tfm)
++{
++	memzero_explicit(crypto_skcipher_ctx(tfm), sizeof(struct ak_ctx));
++}
++
++static void ak_destroy_alg(struct crypto_alg *base)
++{
++	kfree(container_of(base, struct ak_alg, engine_alg.base.base));
++}
++
++static int ak_register_alg(struct ak_device *ak, unsigned int index)
++{
++	const char *name = ak_modes[index].name;
++	struct ak_alg *alg;
++	struct skcipher_alg *sk;
++	int err;
++
++	alg = kzalloc_obj(*alg);
++	if (!alg)
++		return -ENOMEM;
++
++	spin_lock_init(&alg->lock);
++	alg->ak = ak;
++	alg->mode = ak_modes[index].mode;
++	alg->engine_alg.op.do_one_request = ak_crypto_do_one_request;
++	sk = &alg->engine_alg.base;
++	snprintf(sk->base.cra_name, CRYPTO_MAX_ALG_NAME, "%s(aes)", name);
++	snprintf(sk->base.cra_driver_name, CRYPTO_MAX_ALG_NAME, "%s-aes-ak3918", name);
++	sk->base.cra_priority = 300;
++	sk->base.cra_flags = CRYPTO_ALG_ASYNC;
++	sk->base.cra_ctxsize = sizeof(struct ak_ctx);
++	sk->base.cra_blocksize = alg->mode <= AK_CBC ? AES_BLOCK_SIZE : 1;
++	sk->base.cra_module = THIS_MODULE;
++	sk->min_keysize = AES_MIN_KEY_SIZE;
++	sk->max_keysize = AES_MAX_KEY_SIZE;
++	sk->ivsize = alg->mode == AK_ECB ? 0 : AES_BLOCK_SIZE;
++	sk->chunksize = AES_BLOCK_SIZE;
++	sk->init = ak_init_tfm;
++	sk->exit = ak_exit_tfm;
++	sk->setkey = ak_setkey;
++	sk->encrypt = ak_encrypt;
++	sk->decrypt = ak_decrypt;
++
++	err = crypto_engine_register_skcipher(&alg->engine_alg);
++	if (err) {
++		kfree(alg);
++		return err;
++	}
++	/*
++	 * Registration holds a reference until unregister. Existing transforms
++	 * can outlive platform unbind and still need the detached algorithm.
++	 */
++	sk->base.cra_destroy = ak_destroy_alg;
++	ak->algs[ak->num_algs++] = alg;
++	return 0;
++}
++
++static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct ak_device *ak = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf,
++			  "requests %lld\nnative %lld\nbounce %lld\nbytes %lld\nerrors %lld\ntimeouts %lld\n",
++			  atomic64_read(&ak->requests), atomic64_read(&ak->native),
++			  atomic64_read(&ak->bounce), atomic64_read(&ak->bytes),
++			  atomic64_read(&ak->errors), atomic64_read(&ak->timeouts));
++}
++static DEVICE_ATTR_RO(dma_stats);
++
++static struct attribute *ak_attrs[] = { &dev_attr_dma_stats.attr, NULL };
++ATTRIBUTE_GROUPS(ak);
++
++/*
++ * Device core serializes platform PM and remove. Detachment also covers
++ * transforms that remain open across suspend or platform unbind.
++ */
++static void ak_set_admission(struct ak_device *ak, bool enable)
++{
++	unsigned int i;
++	unsigned long flags;
++
++	for (i = 0; i < ak->num_algs; i++) {
++		struct ak_alg *alg = ak->algs[i];
++
++		spin_lock_irqsave(&alg->lock, flags);
++		alg->ak = enable ? ak : NULL;
++		spin_unlock_irqrestore(&alg->lock, flags);
++	}
++	if (!enable)
++		wait_event(ak->drained, !atomic_read(&ak->pending));
++}
++
++static int ak_suspend(struct device *dev)
++{
++	struct ak_device *ak = dev_get_drvdata(dev);
++	int err;
++
++	ak_set_admission(ak, false);
++	if (ak->offline && !ak->unsafe_dma)
++		return 0;
++	err = ak_quiesce(ak);
++	if (err)
++		ak->offline = true;
++	else if (!ak->offline)
++		ak->suspended = true;
++	return err;
++}
++
++static int ak_resume(struct device *dev)
++{
++	struct ak_device *ak = dev_get_drvdata(dev);
++	int err;
++
++	if (!ak->suspended)
++		return 0;
++	ak->suspended = false;
++	err = ak_restart(ak, 0);
++	if (!err)
++		ak_set_admission(ak, true);
++	return err;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ak_pm_ops, ak_suspend, ak_resume);
++
++static void ak_stop(struct ak_device *ak)
++{
++	ak_set_admission(ak, false);
++
++	while (ak->num_algs) {
++		struct ak_alg *alg = ak->algs[--ak->num_algs];
++
++		crypto_engine_unregister_skcipher(&alg->engine_alg);
++	}
++	crypto_engine_exit(ak->engine);
++}
++
++static void ak_release_dma(struct ak_device *ak)
++{
++	if (ak->unsafe_dma) {
++		dev_err(ak->dev, "reset failed; retaining private DMA storage\n");
++		return;
++	}
++	memzero_explicit(ak->dma, sizeof(*ak->dma));
++	dma_free_coherent(ak->dev, sizeof(*ak->dma), ak->dma, ak->dma_addr);
++}
++
++static void ak_remove(struct platform_device *pdev)
++{
++	struct ak_device *ak = platform_get_drvdata(pdev);
++
++	ak_stop(ak);
++	if (!ak->suspended && (!ak->offline || ak->unsafe_dma))
++		ak_quiesce(ak);
++	ak_release_dma(ak);
++}
++
++static int ak_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ak_device *ak;
++	struct clk *clk;
++	unsigned int i;
++	int err;
++
++	ak = devm_kzalloc(dev, sizeof(*ak), GFP_KERNEL);
++	if (!ak)
++		return -ENOMEM;
++	ak->dev = dev;
++	platform_set_drvdata(pdev, ak);
++	ak->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ak->base))
++		return PTR_ERR(ak->base);
++	ak->irq = platform_get_irq(pdev, 0);
++	if (ak->irq < 0)
++		return ak->irq;
++	ak->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(ak->rst))
++		return dev_err_probe(dev, PTR_ERR(ak->rst), "cipher reset\n");
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "cipher clock\n");
++	err = reset_control_reset(ak->rst);
++	if (err)
++		return dev_err_probe(dev, err, "reset cipher\n");
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++	ak->dma = dma_alloc_coherent(dev, sizeof(*ak->dma), &ak->dma_addr, GFP_KERNEL);
++	if (!ak->dma)
++		return -ENOMEM;
++
++	init_completion(&ak->done);
++	init_waitqueue_head(&ak->drained);
++	writel(0, ak->base + AK_IRQ_MASK);
++	writel(AK_IRQ_DMA, ak->base + AK_IRQ_STATUS);
++	err = devm_request_irq(dev, ak->irq, ak_irq, 0, dev_name(dev), ak);
++	if (err)
++		goto free_dma;
++	ak->engine = crypto_engine_alloc_init(dev, false);
++	if (!ak->engine) {
++		err = -ENOMEM;
++		goto free_dma;
++	}
++	err = crypto_engine_start(ak->engine);
++	if (err) {
++		crypto_engine_exit(ak->engine);
++		goto free_dma;
++	}
++	for (i = 0; i < ARRAY_SIZE(ak_modes); i++) {
++		err = ak_register_alg(ak, i);
++		if (err) {
++			ak_remove(pdev);
++			return err;
++		}
++	}
++	return 0;
++
++free_dma:
++	ak_release_dma(ak);
++	return err;
++}
++
++static const struct of_device_id ak_of_match[] = {
++	{ .compatible = "anyka,ak3918av130-encrypt" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ak_of_match);
++
++static struct platform_driver ak_driver = {
++	.probe = ak_probe,
++	.remove = ak_remove,
++	.driver = {
++		.name = "ak3918-aes",
++		.of_match_table = ak_of_match,
++		.pm = pm_sleep_ptr(&ak_pm_ops),
++		.dev_groups = ak_groups,
++	},
++};
++module_platform_driver(ak_driver);
++
++MODULE_AUTHOR("CatPlay");
++MODULE_DESCRIPTION("Anyka AK3918AV130 AES accelerator");
++MODULE_LICENSE("GPL");
+diff --git a/Documentation/devicetree/bindings/crypto/anyka,ak3918av130-encrypt.yaml b/Documentation/devicetree/bindings/crypto/anyka,ak3918av130-encrypt.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/crypto/anyka,ak3918av130-encrypt.yaml
+@@ -0,0 +1,34 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/crypto/anyka,ak3918av130-encrypt.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Anyka AK3918AV130 cipher accelerator
++
++maintainers: []
++
++properties:
++  compatible:
++    const: anyka,ak3918av130-encrypt
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    maxItems: 1
++
++  resets:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++  - resets
++
++additionalProperties: false
+diff --git a/crypto/algif_skcipher.c b/crypto/algif_skcipher.c
+--- a/crypto/algif_skcipher.c
++++ b/crypto/algif_skcipher.c
+@@ -310,10 +310,16 @@
+ 
+ static void *skcipher_bind(const char *name)
+ {
++	static const char * const ak3918_aes_names[] = {
++		"ecb(aes)", "cbc(aes)", "cfb(aes)", "ofb(aes)",
++		"ecb-aes-ak3918", "cbc-aes-ak3918", "cfb-aes-ak3918",
++		"ofb-aes-ak3918", "ctr-aes-ak3918",
++	};
+ 	u32 mask = AF_ALG_CRYPTOAPI_MASK;
+ 
+ 	/* The recv path waits for async skcipher requests to complete. */
+-	if (!strcmp(name, "ctr(aes)"))
++	if (!strcmp(name, "ctr(aes)") ||
++	    match_string(ak3918_aes_names, ARRAY_SIZE(ak3918_aes_names), name) >= 0)
+ 		mask &= ~CRYPTO_ALG_ASYNC;
+ 
+ 	if (strcmp(name, "cbc(paes)") == 0)
