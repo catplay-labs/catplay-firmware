@@ -2,13 +2,8 @@ use crate::{Hwid, nostd::SmallFd, sign_wic};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FlashLayout {
-    /// Modern(custom) firmware - /dev/mtdblock0 reserved as 16MB block + other partitions
-    Modern,
-    /// Legacy firmware - /dev/mtdblock0 + /dev/mtdblock1 + /dev/mtdblock2 = 16MB sum
+    /// Up to four physical partitions totaling 16 MiB.
     Legacy,
-    // Carlinkit Mini Ultra NOR - 16MB SPI NOR - /dev/mtdblock_bbt_ro0 .. ro3 = 16MB sum
-    // 0 = 128KB uboot, 1 = 3MB kernel, 2 = 9.5MB rootfs, 3 = 3.375MB userdata
-    LegacyUltraNor,
     // Carlinkit Mini Ultra NAND = 128MB SPI NAND - /dev/mtdblock_bbt_ro0 .. ro6 = 128MB sum
     LegacyUltraNand,
     /// Unknown flash layout detected
@@ -21,13 +16,13 @@ const FLASH_PARTITIONS: [&str; 4] = [
     "/dev/mtdblock0\0",
     "/dev/mtdblock1\0",
     "/dev/mtdblock2\0",
-    "/dev/mtdblock3\0", // only ultra
+    "/dev/mtdblock3\0",
 ];
 const FLASH_PARTITION_STATS: [&str; 4] = [
     "/sys/class/block/mtdblock0/size\0",
     "/sys/class/block/mtdblock1/size\0",
     "/sys/class/block/mtdblock2/size\0",
-    "/sys/class/block/mtdblock3/size\0", // only ultra
+    "/sys/class/block/mtdblock3/size\0",
 ];
 
 const ULTRA_TEST_PARTITION: &str = "/dev/mtdblock_bbt_ro0";
@@ -79,29 +74,21 @@ impl Flash {
             && SmallFd::open_readonly(ULTRA_TEST_PARTITION).is_ok()
     }
 
+    fn partition_sizes() -> [usize; 4] {
+        core::array::from_fn(|i| Self::stat_partition(i).unwrap_or(0))
+    }
+
     pub fn layout() -> FlashLayout {
-        let mut sizes = [0usize; 4];
+        Self::layout_from_sizes(Self::partition_sizes(), Self::is_ultra())
+    }
 
-        for (i, _) in FLASH_PARTITIONS.iter().enumerate() {
-            if let Ok(size) = Self::stat_partition(i) {
-                sizes[i] = size;
-            }
-        }
-
+    fn layout_from_sizes(sizes: [usize; 4], is_ultra: bool) -> FlashLayout {
         let sum: usize = sizes.iter().sum();
-        if Self::is_ultra() && sum == ULTRA_NAND_FLASH_SIZE {
+        if is_ultra && sum == ULTRA_NAND_FLASH_SIZE {
             return FlashLayout::LegacyUltraNand;
         }
 
-        if sizes[0] == FLASH_SIZE {
-            return FlashLayout::Modern;
-        }
-
-        if sum == FLASH_SIZE && sizes[0] > 0 && sizes[1] > 0 && sizes[2] > 0 {
-            if sizes[3] > 0 && Self::is_ultra() {
-                return FlashLayout::LegacyUltraNor;
-            }
-
+        if sum == FLASH_SIZE {
             return FlashLayout::Legacy;
         }
 
@@ -114,23 +101,8 @@ impl Flash {
         }
 
         match Self::layout() {
-            FlashLayout::Modern => {
-                let fd = SmallFd::open(FLASH_PARTITIONS[0])?;
-                let mut mmap = fd.mmap(0, FLASH_SIZE)?;
-                mmap.write_if_different(offset, data, FLASH_BLOCK_SIZE)?;
-                Self::sync_flash();
-                Ok(())
-            }
-            FlashLayout::Legacy | FlashLayout::LegacyUltraNor => {
-                let mut sizes = [0usize; 4];
-
-                for (i, _) in FLASH_PARTITIONS.iter().enumerate() {
-                    if let Ok(size) = Self::stat_partition(i) {
-                        sizes[i] = size;
-                    } else {
-                        return Err("legacy partition is offline");
-                    }
-                }
+            FlashLayout::Legacy => {
+                let sizes = Self::partition_sizes();
 
                 let mut written = 0;
                 let mut off = offset;
@@ -151,7 +123,11 @@ impl Flash {
 
                     let fd = SmallFd::open(FLASH_PARTITIONS[i])?;
                     let mut mmap = fd.mmap(0, sizes[i])?;
-                    mmap.write_if_different(off, &data[written..written + to_write], FLASH_BLOCK_SIZE)?;
+                    mmap.write_if_different(
+                        off,
+                        &data[written..written + to_write],
+                        FLASH_BLOCK_SIZE,
+                    )?;
                     mmap.msync()?;
 
                     written += to_write;
@@ -178,22 +154,8 @@ impl Flash {
         }
 
         match Self::layout() {
-            FlashLayout::Modern => {
-                let fd = SmallFd::open(FLASH_PARTITIONS[0])?;
-                let mut mmap = fd.mmap(0, FLASH_SIZE)?;
-                mmap.read(offset, data)?;
-                Ok(())
-            }
-            FlashLayout::Legacy | FlashLayout::LegacyUltraNor => {
-                let mut sizes = [0usize; 4];
-
-                for (i, _) in FLASH_PARTITIONS.iter().enumerate() {
-                    if let Ok(size) = Self::stat_partition(i) {
-                        sizes[i] = size;
-                    } else {
-                        return Err("legacy partition is offline");
-                    }
-                }
+            FlashLayout::Legacy => {
+                let sizes = Self::partition_sizes();
 
                 let mut read_total = 0;
                 let mut off = offset;
@@ -274,17 +236,54 @@ impl Flash {
         self.flash_sign(buf, hwid)
     }
 
-    pub fn flash_fitimage(&self, _buf: &[u8]) -> Result<(), &'static str> {
-        if Self::layout() != FlashLayout::Modern {
-            return Err("flash layout too old to use fitImage flash");
-        }
-
-        todo!("TODO: flash to fitImage partition")
-    }
-
     /// Wipe 128KB at offset 0 to softbrick the device (forced USB boot for easier development)
     pub fn softbrick(&self) -> Result<(), &'static str> {
         let buf = [0u8; 131072];
         self.write(0, &buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nor_layout_accepts_any_partition_split_totaling_16mib() {
+        for sizes in [
+            [0x20000, 0x380000, 0xb80000, 0xe0000], // X1600
+            [0x40000, 0xec0000, 0, 0x100000],       // Anyka FIT rootfs
+            [0x40000, 0x80000, 0xf00000, 0x40000],  // migrated i.MX6UL
+            [0x40000, 0x400000, 0xbc0000, 0],       // three partitions
+            [FLASH_SIZE, 0, 0, 0],                  // single physical partition
+        ] {
+            for ultra in [false, true] {
+                assert_eq!(
+                    Flash::layout_from_sizes(sizes, ultra),
+                    FlashLayout::Legacy,
+                    "{sizes:x?}, ultra={ultra}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_and_oversized_nor_layouts_are_unknown() {
+        for sizes in [
+            [0; 4],
+            [0x40000, 0x400000, 0, 0],
+            [FLASH_SIZE, 0x10000, 0, 0],
+        ] {
+            assert_eq!(Flash::layout_from_sizes(sizes, false), FlashLayout::Unknown);
+        }
+    }
+
+    #[test]
+    fn ultra_nand_remains_separate() {
+        let sizes = [0x100000, 0x400000, 0x1000000, 0x6b00000];
+        assert_eq!(
+            Flash::layout_from_sizes(sizes, true),
+            FlashLayout::LegacyUltraNand
+        );
+        assert_eq!(Flash::layout_from_sizes(sizes, false), FlashLayout::Unknown);
     }
 }

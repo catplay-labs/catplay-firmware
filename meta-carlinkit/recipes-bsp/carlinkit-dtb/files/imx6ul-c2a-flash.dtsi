@@ -17,41 +17,28 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-						
-			flash@0 {
-				label = "flash.bin";
-				reg = <0x0 C2A_FLASH_SIZE_HEX>;
+			/* Cover the signed legacy SPL, CSF and provisioning environment. */
+			boot0@0 {
+				label = "boot0";
+				reg = <0x0 C2A_UBOOT_OFFSET_HEX>;
 			};
 
-			ubootspl@1 {
-				label = "u-boot-legacy.imx";
-				reg = <CARLINKIT_UBOOT_OFFSET_HEX CARLINKIT_UBOOT_SIZE_HEX>;
-			};
-
-			ubootspl_csf@2 {
-				label = "u-boot-legacy-csf.bin";
-				reg = <CARLINKIT_UBOOT_CSF_OFFSET_HEX CARLINKIT_UBOOT_CSF_SIZE_HEX>;
-			};
-
-			ubootspl_env@3 {
-				label = "u-boot-legacy-env.bin";
-				reg = <CARLINKIT_UBOOT_ENV_OFFSET_HEX CARLINKIT_UBOOT_ENV_SIZE_HEX>;
-			};
-
-			uboot@4 {
+			uboot@40000 {
 				label = "u-boot.bin";
 				reg = <C2A_UBOOT_OFFSET_HEX C2A_UBOOT_SIZE_HEX>;
 			};
 
-			kernel@5 {
+			kernel@c0000 {
 				label = "fitImage";
-				reg = <C2A_KERNEL_OFFSET_HEX C2A_KERNEL_SIZE_HEX>;
+				/* Include the unused gap before persist in the physical slot. */
+				reg = <C2A_KERNEL_OFFSET_HEX
+				       (C2A_ROOTFS_OFFSET_HEX - C2A_KERNEL_OFFSET_HEX)>;
 			};
 
-			persist@6 {
+			persist@fc0000 {
 				label = "persist";
 				reg = <C2A_ROOTFS_OFFSET_HEX C2A_ROOTFS_SIZE_HEX>;
 			};
-        };
+		};
 	};
 };

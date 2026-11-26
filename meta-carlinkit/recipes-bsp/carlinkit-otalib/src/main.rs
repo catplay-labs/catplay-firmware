@@ -35,7 +35,6 @@ backup <outfile> - backup flash content
 sign <image.bin> <hwid> - sign 16MB bin file using provided HWID
 flash <image.bin> - flash 16MB bin file and autosign using local HWID
 flash_nosign <image.bin> - flash 16MB bin file directly to flash
-flash_fit <fitImage> - flash fitImage firmware file
 ota <file.c2aota> [--staging] [--keep-persist] - flash OTA NAND sections
 var hwid/layout/radio - dump HWID, flash layout type or radio ID for bash scripting. exits with non-zero code if unreadable
 
@@ -198,14 +197,6 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             flash.flash_nosign(file_mapped.mem()).unwrap();
             println!("flash nosign completed!");
         }
-        "flash_fit" => {
-            let file = SmallFd::open_readonly(&args[1]).unwrap();
-            let mut file_mapped = file
-                .mmap_priv(0, file.stat().unwrap().st_size as _)
-                .unwrap();
-            flash.flash_fitimage(file_mapped.mem()).unwrap();
-            println!("flash fit completed!");
-        }
         "ota" => {
             if args.len() < 2 {
                 println!("{}", HELP);
@@ -253,10 +244,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 }
                 "layout" => {
                     let ret = match flash.layout {
-                        carlinkit_otalib::FlashLayout::Modern => "modern",
                         carlinkit_otalib::FlashLayout::Legacy => "legacy",
                         carlinkit_otalib::FlashLayout::Unknown => "unknown",
-                        carlinkit_otalib::FlashLayout::LegacyUltraNor => "legacy_ultra_nor",
                         carlinkit_otalib::FlashLayout::LegacyUltraNand => "legacy_ultra_nand",
                     };
                     println!("{}", ret);
