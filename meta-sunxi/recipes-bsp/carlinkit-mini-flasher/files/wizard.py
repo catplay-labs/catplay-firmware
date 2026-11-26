@@ -25,7 +25,7 @@ PRESETS = {
     "wooboobox": "192.168.1.101",
     "carlinkit": "192.168.50.100",
 }
-BUNDLE_PREFIX = "../x1600-aic8800d80-recov"
+BUNDLE_PREFIX = "../x1600-aic8800d80"
 
 
 
@@ -47,7 +47,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     stage.add_argument("--staging", action="store_true", help="Boot TPL reading SPL and kernel from NOR, without flashing")
     stage.add_argument("--staging-proper", action="store_true", help="Boot USB proper reading the kernel from NOR, without flashing")
     parser.add_argument("--tpl", default=BUNDLE_PREFIX + "-u-boot-tpl.bin")
-    parser.add_argument("--fit", default=BUNDLE_PREFIX + ".fitImage")
+    parser.add_argument("--fit", default=BUNDLE_PREFIX + "-recov.fitImage")
     parser.add_argument("--uboot", default=BUNDLE_PREFIX + "-u-boot-proper.bin")
     parser.add_argument("--staging-tpl", default=BUNDLE_PREFIX + "-u-boot-flash-tpl.bin")
     parser.add_argument("--staging-uboot", default=BUNDLE_PREFIX + "-u-boot-staging-proper.bin")
