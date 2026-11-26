@@ -1,0 +1,376 @@
+Subject: [PATCH] arm: anyka: add BootROM recovery and NOR image sources
+
+Upstream-Status: Inappropriate [Anyka BootROM platform integration]
+
+Keep the freestanding DDR training TPL, SPL configuration and NOR ROM
+header alongside the board sources.
+
+diff --git a/board/anyka/ak3918av130/anyka-spl.config b/board/anyka/ak3918av130/anyka-spl.config
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-spl.config
+@@ -0,0 +1,47 @@
++CONFIG_SPL=y
++CONFIG_SPL_FRAMEWORK=y
++CONFIG_SPL_BOARD_INIT=y
++# CONFIG_SPL_SYS_DCACHE_OFF is not set
++CONFIG_SPL_TEXT_BASE=0x83000000
++CONFIG_SPL_MAX_SIZE=0x3fe00
++CONFIG_SPL_HAS_BSS_LINKER_SECTION=y
++# Required Kconfig input; the generic ARM linker appends BSS to the image.
++CONFIG_SPL_BSS_START_ADDR=0x0
++CONFIG_SPL_BSS_MAX_SIZE=0x10000
++CONFIG_SPL_SYS_MALLOC_F_LEN=0x4000
++CONFIG_SPL_SYS_MALLOC=y
++CONFIG_SPL_HAS_CUSTOM_MALLOC_START=y
++CONFIG_SPL_CUSTOM_SYS_MALLOC_ADDR=0x82000000
++CONFIG_SPL_SYS_MALLOC_SIZE=0x400000
++# dlmalloc also caps each allocation using this unphased setting.
++CONFIG_SYS_MALLOC_LEN=0x400000
++CONFIG_SPL_LIBCOMMON_SUPPORT=y
++CONFIG_SPL_LIBGENERIC_SUPPORT=y
++# CONFIG_SPL_DM is not set
++# CONFIG_SPL_SERIAL is not set
++# CONFIG_SPL_BANNER_PRINT is not set
++# CONFIG_SPL_RAW_IMAGE_SUPPORT is not set
++CONFIG_SPL_FIT=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_SPL_FIT_FULL_CHECK=y
++CONFIG_SPL_FIT_HASH_VERIFY=y
++CONFIG_SPL_CRC32=y
++CONFIG_SPL_OF_LIBFDT=y
++CONFIG_SPL_OS_BOOT=y
++CONFIG_SPL_OS_BOOT_SECURE=y
++# CONFIG_SPL_OS_BOOT_ARGS is not set
++CONFIG_SPL_SPI=y
++# CONFIG_SPL_DM_SPI is not set
++CONFIG_SPL_SPI_FLASH_SUPPORT=y
++# CONFIG_SPL_DM_SPI_FLASH is not set
++# CONFIG_SPL_SPI_FLASH_TINY is not set
++CONFIG_SPL_SPI_FLASH_ZBIT=y
++CONFIG_SPL_SPI_FLASH_WINBOND=y
++CONFIG_SPL_SPI_LOAD=y
++CONFIG_SYS_SPI_KERNEL_OFFS=0x40000
++CONFIG_SYS_SPI_U_BOOT_OFFS=0x40000
++CONFIG_SYS_BOOTM_LEN=0x800000
++# CONFIG_SKIP_LOWLEVEL_INIT is not set
++CONFIG_SKIP_LOWLEVEL_INIT_ONLY=y
++# CONFIG_SPL_SKIP_LOWLEVEL_INIT is not set
++CONFIG_SPL_SKIP_LOWLEVEL_INIT_ONLY=y
+
+diff --git a/board/anyka/ak3918av130/anyka-recovery-tpl.c b/board/anyka/ak3918av130/anyka-recovery-tpl.c
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-recovery-tpl.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "anyka-ddr.h"
++#include "anyka-hw.h"
++
++#define TPL_PARAMS 0x48000800UL
++
++struct tpl_status {
++	volatile unsigned int status;
++	volatile unsigned int elapsed_ticks;
++};
++
++#define TPL_STRINGIFY_INNER(value) #value
++#define TPL_STRINGIFY(value) TPL_STRINGIFY_INNER(value)
++
++/* ABI v2: +0 trains built-in DDR, +4 enters U-Boot, +8 magic,
++ * +16 contains the compiled profile's total delay in microseconds.
++ */
++__asm__(".section .text.entry,\"ax\"\n"
++	".arm\n.global _start\n_start:\n"
++	"b tpl_train_entry\nb tpl_enter_entry\n.ascii \"AKTPL002\"\n"
++	".long " TPL_STRINGIFY(AK_DDR_64M_DELAY_US) "\n.previous\n");
++
++void __attribute__((used)) tpl_train(void)
++{
++	volatile struct tpl_status *result = (void *)TPL_PARAMS;
++	unsigned int elapsed, status;
++
++	ak3918_disable_watchdog();
++	status = train_ddr(ak_ddr_64m, ak_ddr_64m_count, &elapsed);
++	result->elapsed_ticks = elapsed;
++	result->status = status;
++	/* ARM926 drain write buffer: publish SRAM result before ROM resumes. */
++	__asm__ volatile("mcr p15, 0, %0, c7, c10, 4" : : "r" (0) : "memory");
++}
++
++/* BootROM supplies an SVC stack which is only 4-byte aligned. Align C
++ * calls to 8, preserving the exact ROM stack pointer and return address.
++ */
++void __attribute__((naked, used)) tpl_train_entry(void)
++{
++	__asm__ volatile("push {r4, lr}\nmov r4, sp\nbic sp, sp, #7\n"
++			 "bl tpl_train\nmov sp, r4\npop {r4, pc}");
++}
++
++void __attribute__((naked, used)) tpl_enter_entry(void)
++{
++	__asm__ volatile("bic sp, sp, #7\nb tpl_enter_uboot");
++}
++
++void __attribute__((noreturn, used)) tpl_enter_uboot(void)
++{
++	/* Stop IRQ/FIQ before leaving the ROM USB service loop. */
++	__asm__ volatile("mrs r3, cpsr\norr r3, r3, #0xc0\nmsr cpsr_c, r3"
++			 : : : "r3", "cc", "memory");
++	ak3918_disable_watchdog();
++	ak3918_enable_clocks_resets();
++
++	/* ARM926: clean+invalidate D-cache, drain writes, invalidate TLB/I-cache,
++	 * clear SCTLR V/C/M and enable I-cache for pre-relocation code. Everything
++	 * through the final jump stays in one block: no C/stack access afterward.
++	 * USB is shut down later by U-Boot board_quiesce_devices(), not here.
++	 */
++	__asm__ volatile(
++		"mov r0, #0\n"
++		"1: mrc p15, 0, apsr_nzcv, c7, c14, 3\nbne 1b\n"
++		"mcr p15, 0, r0, c7, c10, 4\n"
++		"mcr p15, 0, r0, c8, c7, 0\n"
++		"mcr p15, 0, r0, c7, c5, 0\n"
++		"mrc p15, 0, r3, c1, c0, 0\n"
++		"bic r3, r3, #0x2000\nbic r3, r3, #5\n"
++		"orr r3, r3, #0x1000\n"
++		"mcr p15, 0, r3, c1, c0, 0\nnop\nnop\n"
++		"mov r1, #0\nmov r2, #0\nldr ip, =0x83000000\nbx ip"
++		: : : "r0", "r1", "r2", "r3", "ip", "cc", "memory");
++	__builtin_unreachable();
++}
+
+diff --git a/board/anyka/ak3918av130/anyka-recovery-tpl.lds b/board/anyka/ak3918av130/anyka-recovery-tpl.lds
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-recovery-tpl.lds
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++ENTRY(_start)
++SECTIONS
++{
++	. = 0x48000400;
++	.text : { KEEP(*(.text.entry)) *(.text*) *(.rodata*) }
++	.data : { *(.data*) }
++	__tpl_code_end = .;
++	ASSERT(__tpl_code_end <= 0x48000800, "TPL overlaps its SRAM parameters")
++	. = 0x480007ff;
++	.pad : { BYTE(0) }
++	.bss (NOLOAD) : { *(.bss*) *(COMMON) }
++	ASSERT(SIZEOF(.bss) == 0, "TPL cannot depend on uninitialized BSS")
++	/DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.comment) *(.note*) *(.eh_frame*) }
++}
+
+diff --git a/board/anyka/ak3918av130/anyka-ddr.c b/board/anyka/ak3918av130/anyka-ddr.c
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-ddr.c
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include "anyka-ddr.h"
++#include "anyka-hw.h"
++
++/* AK3918AV130 64 MiB DDR2, SDK 64M_Ram_Param1.
++ * This preserves the resolved sequence previously sent by the USB loader.
++ * Compared with the NOR BootROM script, its two readiness polls are replaced
++ * by fixed 1000 us delays and conditional calibration is omitted. The polls
++ * do not write 0x210000a4/0x21000024. Address zero denotes a delay in us.
++ * Keep this distinction explicit: WRITE/DELAY alone cannot encode the full
++ * ROM script (WAIT_SET, WAIT_CLEAR and calibration with a failure result).
++ */
++const struct ak_ddr_record ak_ddr_64m[] = {
++	{0x21000018, 0x191d1f11},
++	{0x2100001c, 0xff7f3f10},
++	{0x21000014, 0x00df3111},
++	{0x08000004, 0x40000027},
++	{0x00000000, 0x0000000a},
++	{0x21000078, 0x404000a5},
++	{0x2100007c, 0x004000a5},
++	{0x21000004, 0x1b95663d},
++	{0x21000008, 0x00144468},
++	{0x21000000, 0x00134db0},
++	{0x21000098, 0x9c9c3800},
++	{0x2100009c, 0x00080806},
++	{0x00000000, 0x000003e8},
++	{0x21000010, 0x02000000},
++	{0x21000010, 0x02f00000},
++	{0x21000010, 0x02a00400},
++	{0x21000010, 0x02820000},
++	{0x21000010, 0x02830000},
++	{0x21000010, 0x02810042},
++	{0x21000010, 0x02800f72},
++	{0x21000010, 0x02a00400},
++	{0x21000010, 0x02c00000},
++	{0x21000010, 0x02c00000},
++	{0x21000010, 0x02800e72},
++	{0x00000000, 0x00000002},
++	{0x21000010, 0x028103c2},
++	{0x21000010, 0x02810042},
++	{0x21000010, 0x02f00000},
++	{0x2100000c, 0x000012c1},
++	{0x00000000, 0x00000032},
++	{0x21000084, 0x00000c08},
++	{0x21000024, 0x00000001},
++	{0x00000000, 0x000003e8},
++};
++
++const unsigned int ak_ddr_64m_count = sizeof(ak_ddr_64m) / sizeof(ak_ddr_64m[0]);
++
++unsigned int train_ddr(const volatile struct ak_ddr_record *records,
++		       unsigned int count, unsigned int *elapsed_ticks)
++{
++	unsigned int load, control, divider, status = AK_DDR_OK;
++	unsigned int total = 0;
++
++	*elapsed_ticks = 0;
++	if (!count || count > AK_DDR_MAX_RECORDS)
++		return AK_DDR_INVALID;
++
++	load = ak_read32(AK_TIMER1 + AK_TIMER_LOAD);
++	control = ak_read32(AK_TIMER1 + AK_TIMER_CTRL);
++	divider = ak_read32(AK_TIMER1 + AK_TIMER_DIV);
++	/* Free-running 32-bit down-counter, divider 1, 12 MHz source. */
++	ak_write32(AK_TIMER1 + AK_TIMER_CTRL, 0);
++	ak_write32(AK_TIMER1 + AK_TIMER_LOAD, ~0U);
++	ak_write32(AK_TIMER1 + AK_TIMER_DIV, 1);
++	ak_write32(AK_TIMER1 + AK_TIMER_CTRL, AK_TIMER_ENABLE);
++
++	for (unsigned int i = 0; i < count; i++) {
++		unsigned int address = records[i].address;
++		unsigned int value = records[i].value;
++
++		if (address) {
++			if (address & 3U) {
++				status = AK_DDR_INVALID;
++				break;
++			}
++			ak_write32(address, value);
++		} else {
++			unsigned int started, ticks, elapsed = 0;
++			unsigned int polls = AK_TIMER_POLL_LIMIT;
++
++			if (value > ~0U / AK_TIMER_TICKS_PER_US) {
++				status = AK_DDR_INVALID;
++				break;
++			}
++			ticks = value * AK_TIMER_TICKS_PER_US;
++			started = ak_read32(AK_TIMER1 + AK_TIMER_VALUE);
++			do {
++				elapsed = started - ak_read32(AK_TIMER1 + AK_TIMER_VALUE);
++				if (elapsed >= ticks)
++					break;
++			} while (--polls);
++			if (!polls) {
++				status = AK_DDR_TIMEOUT;
++				break;
++			}
++			total += elapsed;
++		}
++	}
++	/* Restore the borrowed timer programming on both success and failure.
++	 * VALUE is read-only; its original counter phase cannot be restored.
++	 */
++	ak_write32(AK_TIMER1 + AK_TIMER_CTRL, 0);
++	ak_write32(AK_TIMER1 + AK_TIMER_LOAD, load);
++	ak_write32(AK_TIMER1 + AK_TIMER_DIV, divider);
++	ak_write32(AK_TIMER1 + AK_TIMER_CTRL, control);
++	*elapsed_ticks = total;
++	return status;
++}
+
+diff --git a/board/anyka/ak3918av130/anyka-ddr.h b/board/anyka/ak3918av130/anyka-ddr.h
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-ddr.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef ANYKA_DDR_H
++#define ANYKA_DDR_H
++
++#define AK_DDR_OK 1U
++#define AK_DDR_TIMEOUT 2U
++#define AK_DDR_INVALID 3U
++/* Bound the parameterized training API; the built-in board profile uses 33. */
++#define AK_DDR_MAX_RECORDS 254U
++/* Also exported in the TPL binary header for host wait/status validation. */
++#define AK_DDR_64M_DELAY_US 2062
++
++struct ak_ddr_record {
++	unsigned int address; /* Zero denotes a delay in microseconds. */
++	unsigned int value;
++};
++
++extern const struct ak_ddr_record ak_ddr_64m[];
++extern const unsigned int ak_ddr_64m_count;
++
++unsigned int train_ddr(const volatile struct ak_ddr_record *records,
++		       unsigned int count, unsigned int *elapsed_ticks);
++#endif
+
+diff --git a/board/anyka/ak3918av130/anyka-nor-image.S b/board/anyka/ak3918av130/anyka-nor-image.S
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-nor-image.S
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/* AV130 mode 6: BootROM copies offset 0x200 to DDR, then enters it. */
++.set AK_BOOT_MODE_NOR, 0x6
++.set AK_BOOT_LOAD_ADDRESS, 0x83000000
++.set AK_BOOT_HEADER_SIZE, 0x200
++/* ROM 0xf10 -> 0x19d4 writes this divider to SYSCTRL[0x0c,17:10]. */
++.set AK_BOOT_SFC_CLOCK_DIV, 5
++/* ROM 0xf64 replaces this field with its detected address-byte count. */
++.set AK_BOOT_NOR_UNUSED_ADDR_BYTES, 0
++/* ROM 0x1c90 selector 1: opcode 0x3b, dual data, eight dummy clocks. */
++.set AK_BOOT_NOR_READ_DUAL_OUTPUT, 1
++
++/* ROM 0x1dd0: 1 selects the L2 transfer path, other values use CPU FIFO. */
++.set AK_BOOT_SFC_READ_L2, 1
++/* Shared NAND page-count slot; NOR ROM 0xf48 overwrites it with zero. */
++.set AK_BOOT_NOR_UNUSED_NAND_PAGE_COUNT, 0
++
++.section .rodata
++.long 0xea000000 | ((.Lpayload - . - 8) >> 2)
++.ascii "AKH322LS"
++.long .Lend - .Lpayload
++.long AK_BOOT_SFC_CLOCK_DIV, AK_BOOT_NOR_UNUSED_ADDR_BYTES
++.long AK_BOOT_NOR_READ_DUAL_OUTPUT, AK_BOOT_MODE_NOR
++.long AK_BOOT_LOAD_ADDRESS, AK_BOOT_SFC_READ_L2
++.long AK_BOOT_NOR_UNUSED_NAND_PAGE_COUNT
++/* ROM 0xe40/0xf7c passes header + 0x2c to the DDR table interpreter. */
++.long 0x21000018, 0x191d1f11
++.long 0x2100001c, 0xff7f3f10, 0x21000014, 0x00df3111
++.long 0x08000004, 0x40000027, 0x66668888
++.long 0x0000000a, 0x21000078, 0x404000a5, 0x2100007c
++.long 0x004000a5, 0x21000004, 0x1b95663d, 0x21000008
++.long 0x00144468, 0x21000000, 0x00134db0, 0x21000098
++.long 0x9c9c3800, 0x2100009c, 0x00080806, 0x66668881
++.long 0x210000a4, 0x00010000, 0x21000010, 0x02000000
++.long 0x21000010, 0x02f00000, 0x21000010, 0x02a00400
++.long 0x21000010, 0x02820000, 0x21000010, 0x02830000
++.long 0x21000010, 0x02810042, 0x21000010, 0x02800f72
++.long 0x21000010, 0x02a00400, 0x21000010, 0x02c00000
++.long 0x21000010, 0x02c00000, 0x21000010, 0x02800e72
++.long 0x66668888, 0x00000002, 0x21000010, 0x028103c2
++.long 0x21000010, 0x02810042, 0x21000010, 0x02f00000
++.long 0x2100000c, 0x000012c1, 0x66668888, 0x00000032
++.long 0x21000084, 0x00000c08, 0x21000024, 0x00000001
++.long 0x66668882, 0x54535150, 0x66668880, 0x21000024
++.long 0xfffffffb, 0x88888888, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x50495053
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++.long 0x00000000, 0x00000000, 0x00000000, 0x00000000
++
++.org AK_BOOT_HEADER_SIZE
++.Lpayload:
++.incbin "spl/u-boot-spl.bin"
++.balign 4, 0
++.Lend:

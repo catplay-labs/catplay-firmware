@@ -1,0 +1,562 @@
+Subject: [PATCH] spi: add AK3918AV130 non-DM SFC controller
+Upstream-Status: Inappropriate [Anyka platform integration]
+
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -20,6 +20,14 @@ menuconfig SPI
+ 
+ if SPI
+ 
++config SPI_AK3918
++	bool "Anyka AK3918AV130 SFC"
++	depends on ARCH_AK3918 && !DM_SPI
++	select SPI_MEM
++	select SPL_SPRINTF if SPL
++	help
++	  Synchronous non-DM SPI NOR controller with optional L2 RX DMA.
++
+ config DM_SPI
+ 	bool "Enable Driver Model for SPI drivers"
+ 	depends on DM
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -4,6 +4,8 @@
+ # Wolfgang Denk, DENX Software Engineering, wd@denx.de.
+ 
+ # There are many options which enable SPI, so make this library available
++obj-$(CONFIG_SPI_AK3918) += ak3918_sfc.o
++
+ ifdef CONFIG_$(PHASE_)DM_SPI
+ obj-y += spi-uclass.o
+ obj-$(CONFIG_CADENCE_QSPI) += cadence_qspi.o cadence_qspi_apb.o
+
+diff --git a/drivers/spi/ak3918_sfc.c b/drivers/spi/ak3918_sfc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/spi/ak3918_sfc.c
+@@ -0,0 +1,510 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* AK3918AV130 synchronous, non-DM SPI controller. */
++#include <asm/io.h>
++#include <linux/errno.h>
++#include <linux/types.h>
++#include <linux/delay.h>
++#include <linux/bitops.h>
++#include <malloc.h>
++#include <spi.h>
++#include <spi-mem.h>
++#include <time.h>
++#include <asm/cache.h>
++#include <cpu_func.h>
++#include <vsprintf.h>
++#include <hang.h>
++#include <string.h>
++#include <anyka-sfc.h>
++
++/* Clock selection: begin */
++/* SYSCTRL PHY divider is 1..256; SFC BAUD divider is 2..1024.
++ * Search legal products, rather than independently rounding two dividers:
++ * a lower PHY clock can sometimes give a faster final clock below the cap.
++ */
++static int ak_sfc_clock_params(u32 pll_hz, u32 target_hz,
++			       u32 *phy, u32 *baud, u32 *actual)
++{
++	u32 p, best = 0;
++
++	if (!pll_hz || !target_hz)
++		return -EINVAL;
++	for (p = 1; p <= 256; p++) {
++		u64 denominator = (u64)target_hz * p;
++		u32 b;
++
++		if ((u64)pll_hz > (u64)200000000 * p)
++			continue;
++		b = ((u64)pll_hz + denominator - 1) / denominator;
++		if (b < 2)
++			b = 2;
++		if (b > 1024 || (best && p * b >= best))
++			continue;
++		best = p * b;
++		*phy = p;
++		*baud = b;
++	}
++	if (!best)
++		return -ERANGE;
++	*actual = pll_hz / best;
++	return *actual ? 0 : -ERANGE;
++}
++
++/* Clock selection: end */
++
++/* Operation validation: begin */
++struct ak_sfc_op {
++	u32 addr, len;
++	u8 opcode, addr_bytes, dummy, data_width;
++	bool write;
++};
++
++static int ak_sfc_decode(const u8 *header, u32 hlen, u32 len,
++			 bool write, struct ak_sfc_op *op)
++{
++	u32 i, dummy;
++
++	if (!hlen || hlen > 6 || len > 8192)
++		return -EINVAL;
++	dummy = header[0] == 0x0b || header[0] == 0x0c || header[0] == 0x5a ||
++		header[0] == 0x3b || header[0] == 0x3c ||
++		header[0] == 0x6b || header[0] == 0x6c;
++	if (hlen < 1 + dummy || hlen - 1 - dummy > 4 ||
++	    (dummy && (write || !len || hlen < 5)))
++		return -EINVAL;
++	/* Address and instruction stay single-lane; 1-2-2/1-4-4 are not exposed. */
++	if (header[0] == 0xbb || header[0] == 0xeb)
++		return -EOPNOTSUPP;
++	memset(op, 0, sizeof(*op));
++	op->opcode = header[0];
++	op->addr_bytes = hlen - 1 - dummy;
++	op->dummy = dummy * 8;
++	op->len = len;
++	op->write = write || !len;
++	if (header[0] == 0x3b || header[0] == 0x3c)
++		op->data_width = 1;
++	if (header[0] == 0x6b || header[0] == 0x6c)
++		op->data_width = 2;
++	for (i = 0; i < op->addr_bytes; i++)
++		op->addr = (op->addr << 8) | header[i + 1];
++	return 0;
++}
++
++static bool ak_sfc_dma_buffer(u64 address, u32 length)
++{
++	return length >= 64 && length <= 8192 && !(length & 63) &&
++	       !(address & (CONFIG_SYS_CACHELINE_SIZE - 1)) &&
++	       address >= 0x80000000ULL &&
++	       address <= 0x84000000ULL - length;
++}
++
++/* Operation validation: end */
++
++#define AK_SYS_PLL       0x08000008UL
++#define AK_SYS_SFC_CLK   0x0800000cUL
++#define AK_SYS_GATE      0x0800001cUL
++#define AK_SYS_RESET     0x08000020UL
++#define AK_SYS_PINMUX    0x08000188UL
++#define AK_SFC           0x20120000UL
++#define AK_L2            0x20140000UL
++#define SFC_SYS_GATE     BIT(5)
++#define SFC_RESETS       (BIT(5) | BIT(31))
++#define SFC_PHY_DIV_MASK GENMASK(17, 10)
++#define SFC_PHY_ENABLE   BIT(18)
++#define SFC_PHY_UPDATE   BIT(19)
++#define SFC_FIFO_STATUS  0x0c0
++#define SFC_STATUS       0x0d0
++#define SFC_INT_MASK     0x0d4
++#define SFC_WORK_MODE    0x100
++#define SFC_CS_TIMING    0x104
++#define SFC_BAUD         0x108
++#define SFC_WAIT         0x10c
++#define SFC_RXDS         0x11c
++#define SFC_ENABLE       0x180
++#define SFC_FIFO         0x184
++#define SFC_DMA_LENGTH   0x190
++#define SFC_INST         0x200
++#define SFC_ADDR         0x204
++#define SFC_DATA         0x20c
++#define SFC_INTERFACE    0x220
++#define SFC_LENGTH       0x224
++#define SFC_INTERVAL     0x22c
++#define SFC_FIFO_TX_EMPTY BIT(2)
++#define SFC_FIFO_RX_COUNT GENMASK(31, 24)
++#define SFC_DONE         BIT(4)
++#define SFC_FIFO_CLEAR   BIT(4)
++#define SFC_XIP_HOLD     BIT(0)
++#define SFC_XIP_IDLE     BIT(1)
++#define SFC_XIP_MODE     BIT(2)
++#define SFC_START        BIT(31)
++#define SFC_DMA          BIT(30)
++#define SFC_REGDATA      BIT(28)
++#define SFC_PHASE_INST   BIT(6)
++#define SFC_PHASE_ADDR   BIT(7)
++#define SFC_PHASE_WAIT   BIT(9)
++#define SFC_PHASE_DATA   BIT(10)
++#define SFC_PHASE_WRITE  BIT(14)
++#define SFC_DATA_WIDTH_SHIFT 4
++#define SFC_RXDS_DATA    BIT(28)
++#define SFC_BAUD_DIV_MASK GENMASK(9, 0)
++#define L2_RESET         BIT(9)
++#define L2_ADDR_BUF1     0x04
++#define L2_COUNT_BUF1    0x44
++#define L2_DMA_REQ       0x80
++#define L2_FRAC_CFG      0x84
++#define L2_COMMON_CFG    0x88
++#define L2_UART_CFG      0x8c
++#define L2_ASSIGN1      0x90
++#define L2_ASSIGN2      0x94
++#define L2_IRQ_ENABLE   0x9c
++#define L2_DMA_ENABLE   BIT(0)
++#define L2_REQUEST      BIT(25)
++#define L2_ENABLE       (BIT(1) | BIT(17))
++#define L2_CLEAR_BUF1   BIT(25)
++#define L2_FRAC_ENABLE  (BIT(29) | BIT(28))
++#define L2_UART_ENABLE_CLEAR (GENMASK(31, 28) | GENMASK(23, 16))
++#define L2_SFC_BUF1     1U
++#define AK_TIMEOUT_US   1000000
++
++struct ak_sfc_slave {
++	struct spi_slave slave;
++	u8 header[6];
++	u32 header_len;
++	ulong started;
++	u32 budget;
++};
++
++static u32 last_hz, dma_reads, pio_ops;
++
++static struct ak_sfc_slave *to_ak(struct spi_slave *slave)
++{
++	return container_of(slave, struct ak_sfc_slave, slave);
++}
++
++static bool ak_expired(struct ak_sfc_slave *sfc)
++{
++	return (ulong)(timer_get_us() - sfc->started) >= sfc->budget;
++}
++
++static int ak_wait(struct ak_sfc_slave *sfc, ulong reg, u32 mask, u32 wanted)
++{
++	for (;;) {
++		if (ak_expired(sfc))
++			return -ETIMEDOUT;
++		if ((readl(reg) & mask) == wanted)
++			return 0;
++	}
++}
++
++static void ak_deadline(struct ak_sfc_slave *sfc)
++{
++	sfc->started = timer_get_us();
++	sfc->budget = AK_TIMEOUT_US;
++}
++
++/* Reset is an abort fence; clearing DMAREQ alone is not a DMA stop. */
++static void ak_sfc_stop(bool dma, bool error)
++{
++	if (error)
++		setbits_le32(AK_SYS_RESET, SFC_RESETS);
++	else
++		writel(0, AK_SFC + SFC_ENABLE);
++	(void)readl(error ? AK_SYS_RESET : AK_SFC + SFC_ENABLE);
++	if (dma) {
++		setbits_le32(AK_SYS_RESET, L2_RESET);
++		if (!(readl(AK_SYS_RESET) & L2_RESET))
++			panic("Anyka L2 reset failed; retaining DMA memory");
++	}
++}
++
++static int ak_sfc_init(struct ak_sfc_slave *sfc, u32 hz)
++{
++	u32 phy, baud, actual, shift, mask = 0, mux = 0;
++	u32 pll = readl(AK_SYS_PLL);
++	u32 pll_hz = 24000000ULL * ((pll & 0x1fff) + 1) /
++		((((pll >> 13) & 0x3f) + 1) * (((pll >> 19) & 0xf) + 1));
++	int ret = ak_sfc_clock_params(pll_hz, hz, &phy, &baud, &actual);
++
++	if (ret)
++		return ret;
++	/* Gate and reset the controller before replacing inherited clock/mux. */
++	setbits_le32(AK_SYS_GATE, SFC_SYS_GATE);
++	setbits_le32(AK_SYS_RESET, SFC_RESETS);
++	(void)readl(AK_SYS_RESET);
++	for (shift = 6; shift <= 21; shift += 3) {
++		mask |= 3U << shift;
++		mux |= 2U << shift;
++	}
++	clrsetbits_le32(AK_SYS_PINMUX, mask, mux);
++	/* UPDATE only latches with the inherited PHY enable cleared. */
++	clrsetbits_le32(AK_SYS_SFC_CLK, SFC_PHY_DIV_MASK | SFC_PHY_ENABLE,
++			(phy - 1) << 10);
++	setbits_le32(AK_SYS_SFC_CLK, SFC_PHY_UPDATE);
++	ret = ak_wait(sfc, AK_SYS_SFC_CLK, SFC_PHY_UPDATE, 0);
++	if (ret)
++		return ret;
++	setbits_le32(AK_SYS_SFC_CLK, SFC_PHY_ENABLE);
++	clrbits_le32(AK_SYS_GATE, SFC_SYS_GATE);
++	clrbits_le32(AK_SYS_RESET, SFC_RESETS);
++	setbits_le32(AK_SFC + SFC_WORK_MODE, SFC_XIP_HOLD);
++	ret = ak_wait(sfc, AK_SFC + SFC_WORK_MODE, SFC_XIP_IDLE, SFC_XIP_IDLE);
++	if (ret)
++		return ret;
++	clrbits_le32(AK_SFC + SFC_WORK_MODE, SFC_XIP_MODE);
++	writel(0x99, AK_SFC + SFC_CS_TIMING);
++	writel(SFC_RXDS_DATA, AK_SFC + SFC_RXDS);
++	writel(SFC_DONE, AK_SFC + SFC_INT_MASK);
++	clrsetbits_le32(AK_SFC + SFC_FIFO_STATUS, 0xffff, 0x504);
++	clrsetbits_le32(AK_SFC + SFC_BAUD, SFC_BAUD_DIV_MASK, baud - 1);
++	udelay(1);
++	last_hz = actual;
++	return ak_expired(sfc) ? -ETIMEDOUT : 0;
++}
++
++static void ak_l2_prepare(void *buffer, u32 length)
++{
++	/* There are no other DMA clients in this boot stage; console is FIFO. */
++	clrbits_le32(AK_SYS_GATE, L2_RESET);
++	setbits_le32(AK_SYS_RESET, L2_RESET);
++	(void)readl(AK_SYS_RESET);
++	clrbits_le32(AK_SYS_RESET, L2_RESET);
++	writel(0, AK_L2 + L2_IRQ_ENABLE);
++	writel(L2_DMA_ENABLE, AK_L2 + L2_DMA_REQ);
++	writel(L2_FRAC_ENABLE, AK_L2 + L2_FRAC_CFG);
++	writel(L2_UART_ENABLE_CLEAR, AK_L2 + L2_UART_CFG);
++	/* Common buffer1 assigned to SFC selector0, direction BUF2MEM. */
++	writel(L2_SFC_BUF1, AK_L2 + L2_ASSIGN1);
++	writel(0, AK_L2 + L2_ASSIGN2);
++	writel(L2_ENABLE | L2_CLEAR_BUF1, AK_L2 + L2_COMMON_CFG);
++	writel((ulong)buffer, AK_L2 + L2_ADDR_BUF1);
++	writel(length / 64, AK_L2 + L2_COUNT_BUF1);
++	/* ARM926 drain write buffer before exposing the destination to DMA. */
++	mb();
++	/* Reassert global enable with the request; an idle read can return zero. */
++	writel(readl(AK_L2 + L2_DMA_REQ) | L2_DMA_ENABLE | L2_REQUEST,
++	       AK_L2 + L2_DMA_REQ);
++	(void)readl(AK_L2 + L2_DMA_REQ);
++}
++
++static int ak_sfc_exec(struct ak_sfc_slave *sfc, const struct ak_sfc_op *op,
++		       void *buffer)
++{
++	u32 iface = SFC_PHASE_INST, val, transferred = 0;
++	bool regdata = op->len <= 4;
++	ulong start = (ulong)buffer;
++	bool dma = !op->write && ak_sfc_dma_buffer(start, op->len);
++	bool dma_prepared = false;
++	int ret;
++
++	if (ak_expired(sfc))
++		return -ETIMEDOUT;
++	setbits_le32(AK_SFC + SFC_WORK_MODE, SFC_FIFO_CLEAR);
++	ret = ak_wait(sfc, AK_SFC + SFC_WORK_MODE, SFC_FIFO_CLEAR, 0);
++	if (ret)
++		goto stop;
++	writel(SFC_DONE, AK_SFC + SFC_STATUS);
++	writel(op->opcode, AK_SFC + SFC_INST);
++	writel(op->addr, AK_SFC + SFC_ADDR);
++	writel(op->dummy ? op->dummy - 1 : 0, AK_SFC + SFC_WAIT);
++	if (regdata)
++		iface |= SFC_REGDATA;
++	if (op->addr_bytes)
++		iface |= SFC_PHASE_ADDR;
++	if (op->dummy)
++		iface |= SFC_PHASE_WAIT;
++	if (op->len)
++		iface |= SFC_PHASE_DATA;
++	if (op->write)
++		iface |= SFC_PHASE_WRITE;
++	iface |= (u32)op->data_width << SFC_DATA_WIDTH_SHIFT;
++	writel(iface, AK_SFC + SFC_INTERFACE);
++	val = op->len ? (op->len - 1) << 6 : 0;
++	if (op->addr_bytes)
++		val |= (op->addr_bytes - 1) << 2;
++	writel(val, AK_SFC + SFC_LENGTH);
++	writel(0, AK_SFC + SFC_ENABLE);
++	writel(9, AK_SFC + SFC_INTERVAL);
++	if (regdata && op->write) {
++		val = 0;
++		for (; transferred < op->len; transferred++)
++			val |= (u32)((u8 *)buffer)[transferred] << (8 * transferred);
++		writel(val, AK_SFC + SFC_DATA);
++	}
++	if (dma) {
++		flush_dcache_range(start, start + op->len);
++		ak_l2_prepare(buffer, op->len);
++		dma_prepared = true;
++		writel(op->len, AK_SFC + SFC_DMA_LENGTH);
++	}
++	writel(SFC_START | (dma ? SFC_DMA : 0), AK_SFC + SFC_ENABLE);
++	for (;;) {
++		u32 status = readl(AK_SFC + SFC_STATUS);
++
++		if (ak_expired(sfc)) {
++			ret = -ETIMEDOUT;
++			break;
++		}
++		if (!dma && regdata && !op->write && (status & SFC_DONE)) {
++			val = readl(AK_SFC + SFC_DATA);
++			for (; transferred < op->len; transferred++)
++				((u8 *)buffer)[transferred] = val >> (8 * transferred);
++		}
++		if (!dma && !regdata && transferred < op->len &&
++		    (op->write ? (status & SFC_FIFO_TX_EMPTY) :
++		     (readl(AK_SFC + SFC_FIFO_STATUS) & SFC_FIFO_RX_COUNT))) {
++			u32 i, n = min(4U, op->len - transferred);
++
++			val = op->write ? 0 : readl(AK_SFC + SFC_FIFO);
++			for (i = 0; i < n; i++) {
++				if (op->write)
++					val |= (u32)((u8 *)buffer)[transferred + i] << (8 * i);
++				else
++					((u8 *)buffer)[transferred + i] = val >> (8 * i);
++			}
++			if (op->write) {
++				writel(val, AK_SFC + SFC_FIFO);
++				udelay(1);
++			}
++			transferred += n;
++		}
++		if ((status & SFC_DONE) && (dma ?
++		    !(readl(AK_L2 + L2_DMA_REQ) & L2_REQUEST) : transferred == op->len)) {
++			ret = 0;
++			break;
++		}
++	}
++stop:
++	ak_sfc_stop(dma_prepared, ret != 0);
++	if (dma_prepared)
++		invalidate_dcache_range(start, start + op->len);
++	if (!ret) {
++		if (dma)
++			dma_reads++;
++		else
++			pio_ops++;
++	}
++	return ret;
++}
++
++void spi_init(void) {}
++
++struct spi_slave *spi_setup_slave(uint bus, uint cs, uint hz, uint mode)
++{
++	struct ak_sfc_slave *sfc;
++
++	if (bus || cs || (mode & ~(SPI_RX_QUAD | SPI_RX_DUAL)) || !hz)
++		return NULL;
++	sfc = spi_alloc_slave(struct ak_sfc_slave, bus, cs);
++	if (!sfc)
++		return NULL;
++	ak_deadline(sfc);
++	if (ak_sfc_init(sfc, hz)) {
++		free(sfc);
++		return NULL;
++	}
++	sfc->slave.mode = mode;
++	sfc->slave.max_read_size = 8192;
++	sfc->slave.max_write_size = 8192 + sizeof(sfc->header);
++	return &sfc->slave;
++}
++
++void spi_free_slave(struct spi_slave *slave) { free(to_ak(slave)); }
++int spi_claim_bus(struct spi_slave *slave) { to_ak(slave)->header_len = 0; return 0; }
++void spi_release_bus(struct spi_slave *slave) { to_ak(slave)->header_len = 0; }
++
++int spi_xfer(struct spi_slave *slave, uint bitlen, const void *dout,
++	     void *din, ulong flags)
++{
++	struct ak_sfc_slave *sfc = to_ak(slave);
++	struct ak_sfc_op op;
++	u32 len = bitlen / 8;
++	int ret;
++
++	if (bitlen % 8 || (flags & ~(SPI_XFER_BEGIN | SPI_XFER_END)) ||
++	    (din && dout) || len > 8192)
++		return -EINVAL;
++	if (flags & SPI_XFER_BEGIN) {
++		sfc->header_len = 0;
++		if (!dout || !len || len > sizeof(sfc->header))
++			return -EINVAL;
++		memcpy(sfc->header, dout, len);
++		sfc->header_len = len;
++		len = 0;
++		dout = NULL;
++	}
++	if (!(flags & SPI_XFER_END))
++		return flags & SPI_XFER_BEGIN ? 0 : -EOPNOTSUPP;
++	if (len && !din && !dout)
++		return -EINVAL;
++	ret = ak_sfc_decode(sfc->header, sfc->header_len, len, !din, &op);
++	sfc->header_len = 0;
++	if (ret)
++		return ret;
++	if ((op.data_width == 2 && !(slave->mode & SPI_RX_QUAD)) ||
++	    (op.data_width == 1 && !(slave->mode & SPI_RX_DUAL)))
++		return -EOPNOTSUPP;
++	ak_deadline(sfc);
++	return ak_sfc_exec(sfc, &op, din ? din : (void *)dout);
++}
++
++int spi_mem_adjust_op_size(struct spi_slave *slave, struct spi_mem_op *op)
++{
++	u32 len = min(op->data.nbytes, 8192U);
++
++	if (!len)
++		return -EINVAL;
++	if (op->data.dir == SPI_MEM_DATA_IN &&
++	    !((ulong)op->data.buf.in & (CONFIG_SYS_CACHELINE_SIZE - 1)) &&
++	    len >= 64)
++		len &= ~63U;
++	op->data.nbytes = len;
++	return 0;
++}
++
++void ak3918_sfc_stats(u32 *hz, u32 *dma, u32 *pio)
++{
++	*hz = last_hz; *dma = dma_reads; *pio = pio_ops;
++}
++
++/* No production boot path calls this operation. One shared deadline includes
++ * reset, pinctrl, clock latch, WREN, erase and every status transaction.
++ */
++int ak3918_sfc_erase_boot0(void)
++{
++	struct ak_sfc_slave sfc = {};
++	struct ak_sfc_op status = { .opcode = 5, .len = 1 };
++	struct ak_sfc_op wren = { .opcode = 6, .write = true };
++	struct ak_sfc_op erase = { .opcode = 0x20, .addr_bytes = 3, .write = true };
++	u8 sr;
++	int ret;
++
++	ak_deadline(&sfc);
++	ret = ak_sfc_init(&sfc, 1000000);
++	if (ret)
++		goto stop;
++	do {
++		ret = ak_sfc_exec(&sfc, &status, &sr);
++		if (ret)
++			goto stop;
++	} while (sr & 1);
++	ret = ak_sfc_exec(&sfc, &wren, NULL);
++	if (ret)
++		goto stop;
++	ret = ak_sfc_exec(&sfc, &status, &sr);
++	if (ret)
++		goto stop;
++	if (!(sr & 2)) {
++		ret = -EIO;
++		goto stop;
++	}
++	ret = ak_sfc_exec(&sfc, &erase, NULL);
++	if (ret)
++		goto stop;
++	do {
++		ret = ak_sfc_exec(&sfc, &status, &sr);
++		if (ret)
++			goto stop;
++	} while (sr & 1);
++stop:
++	ak_sfc_stop(false, ret != 0);
++	return ret;
++}
+
+diff --git a/include/anyka-sfc.h b/include/anyka-sfc.h
+new file mode 100644
+--- /dev/null
++++ b/include/anyka-sfc.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef ANYKA_SFC_H
++#define ANYKA_SFC_H
++#include <linux/types.h>
++int ak3918_sfc_erase_boot0(void);
++void ak3918_sfc_stats(u32 *hz, u32 *dma, u32 *pio);
++#endif

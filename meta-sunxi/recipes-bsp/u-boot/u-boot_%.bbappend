@@ -16,6 +16,101 @@ PV:v851s = "${C2A_UBOOT_VERSION}"
 PV:v821 = "${C2A_UBOOT_VERSION}"
 SRC_URI_RISCV:v821 = ""
 
+SRC_URI:remove:ak3918av130-aic8800d80 = "${C2A_UBOOT_REPLACED_URI}"
+SRC_URI:prepend:ak3918av130-aic8800d80 = "${C2A_UBOOT_GIT_URI} "
+SRC_URI:append:ak3918av130-aic8800d80 = " \
+    file://shared/0074-common-board-f-zero-initialize-state.patch \
+    file://anyka/0001-arm-add-AK3918AV130-RAM-recovery.patch \
+    file://anyka/0002-spi-add-AK3918-non-DM-SFC.patch \
+    file://shared/spi/0073-spi-mem-nodm-allow-controller-operation-sizing.patch \
+    file://shared/0043-spl-fit-verify-image-hashes.patch \
+    file://shared/nor/0060-spi-nor-spl-manufacturers.patch \
+    file://anyka/0003-arm-anyka-add-BootROM-recovery-and-NOR-sources.patch \
+    file://anyka/ak3918av130_ram_defconfig \
+"
+SRCREV:ak3918av130-aic8800d80 = "${C2A_UBOOT_SRCREV}"
+PV:ak3918av130-aic8800d80 = "${C2A_UBOOT_VERSION}"
+
+# Both machines ship the same RAM proper; NOR/staging use separate SPL builds.
+
+python do_patch:append:ak3918av130-aic8800d80() {
+    from pathlib import Path
+    import shutil
+    unpack = Path(d.getVar("UNPACKDIR")) / "anyka"
+    source = Path(d.getVar("S"))
+    shutil.copyfile(unpack / "ak3918av130_ram_defconfig", source / "configs/ak3918av130_ram_defconfig")
+}
+
+do_configure:ak3918av130-aic8800d80() {
+    oe_runmake -C "${S}" O="${B}" ak3918av130_ram_defconfig
+    printf '%s\n' 'CONFIG_ANYKA_WIPE_BOOT0_TEST=y' > "${B}/anyka-wipe.config"
+    for variant in nor staging wipe-test; do
+        output="${B}/$variant"
+        install -Dm0644 "${B}/.config" "$output/.config"
+        "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" \
+            "$output/.config" "${S}/board/anyka/ak3918av130/anyka-spl.config"
+        case "$variant" in
+            staging) overlay="" ;;
+            wipe-test) overlay="${B}/anyka-wipe.config" ;;
+            nor) overlay="" ;;
+        esac
+        if [ -n "$overlay" ]; then
+            "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" "$output/.config" "$overlay"
+        fi
+        oe_runmake -C "${S}" O="$output" olddefconfig
+    done
+}
+
+do_compile:ak3918av130-aic8800d80() {
+    unset LDFLAGS CFLAGS CPPFLAGS
+    oe_runmake -C "${S}" O="${B}" u-boot.bin u-boot-initial-env
+    for variant in nor staging wipe-test; do
+        oe_runmake -C "${S}" O="${B}/$variant" spl/u-boot-spl.bin
+        test "$(stat -c %s "${B}/$variant/spl/u-boot-spl.bin")" -le 261632
+    done
+    for unit in anyka-recovery-tpl anyka-ddr anyka-hw; do
+        ${CC} -marm -march=armv5te -Os -ffreestanding -fno-builtin \
+            -DANYKA_RECOVERY_TPL=1 \
+            -fno-pic -fno-pie -fno-stack-protector -fno-common \
+            -fno-delete-null-pointer-checks -fno-unwind-tables \
+            -fno-asynchronous-unwind-tables -fomit-frame-pointer \
+            -ffunction-sections -fdata-sections -fstack-usage \
+            -Wstack-usage=128 -Werror -I "${S}/board/anyka/ak3918av130" \
+            -c "${S}/board/anyka/ak3918av130/$unit.c" -o "${B}/$unit.o"
+    done
+    ${CC} -marm -march=armv5te -nostdlib -static -no-pie \
+        -Wl,--gc-sections,--build-id=none,-T,"${S}/board/anyka/ak3918av130/anyka-recovery-tpl.lds" \
+        -Wl,-Map,"${B}/anyka-recovery-tpl.map" \
+        "${B}/anyka-recovery-tpl.o" "${B}/anyka-ddr.o" "${B}/anyka-hw.o" \
+        -o "${B}/anyka-recovery-tpl.elf"
+    test -z "$(${NM} -u "${B}/anyka-recovery-tpl.elf")"
+    ${OBJCOPY} -O binary "${B}/anyka-recovery-tpl.elf" "${B}/anyka-recovery-tpl.bin"
+    test "$(stat -c %s "${B}/anyka-recovery-tpl.bin")" -eq 1024
+    ${AS} -I "${B}/nor" -o "${B}/anyka-nor-image.o" "${S}/board/anyka/ak3918av130/anyka-nor-image.S"
+    ${OBJCOPY} -O binary -j .rodata "${B}/anyka-nor-image.o" "${B}/u-boot-nor.bin"
+    test "$(stat -c %s "${B}/u-boot-nor.bin")" -le 262144
+}
+
+do_deploy:append:ak3918av130-aic8800d80() {
+    install -Dm0644 "${B}/anyka-recovery-tpl.bin" "${DEPLOYDIR}/anyka-recovery-tpl.bin"
+    install -Dm0644 "${B}/anyka-recovery-tpl.elf" "${DEPLOYDIR}/${MACHINE}-recovery-tpl.elf"
+    install -Dm0644 "${B}/anyka-recovery-tpl.map" "${DEPLOYDIR}/${MACHINE}-recovery-tpl.map"
+    cat "${B}/anyka-recovery-tpl.su" "${B}/anyka-ddr.su" "${B}/anyka-hw.su" \
+        > "${DEPLOYDIR}/${MACHINE}-recovery-tpl.su"
+    install -Dm0644 "${B}/u-boot-nor.bin" "${DEPLOYDIR}/u-boot-nor.bin"
+    install -Dm0644 "${B}/.config" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.config"
+    install -Dm0644 "${B}/u-boot" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.elf"
+    install -Dm0644 "${B}/u-boot.map" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.map"
+    for variant in nor staging wipe-test; do
+        label="$variant-spl"
+        [ "$variant" != nor ] || label=spl
+        install -Dm0644 "${B}/$variant/spl/u-boot-spl.bin" "${DEPLOYDIR}/${MACHINE}-u-boot-$label.bin"
+        install -Dm0644 "${B}/$variant/spl/u-boot-spl" "${DEPLOYDIR}/${MACHINE}-u-boot-$label.elf"
+        install -Dm0644 "${B}/$variant/spl/u-boot-spl.map" "${DEPLOYDIR}/${MACHINE}-u-boot-$label.map"
+        install -Dm0644 "${B}/$variant/.config" "${DEPLOYDIR}/${MACHINE}-u-boot-$label.config"
+    done
+}
+
 C2A_UBOOT_COMMON_FILES = "${C2A_UBOOT_SHARED_FILES} ${C2A_UBOOT_V851_FILES} ${C2A_UBOOT_V821_FILES}"
 SRC_URI:append:v851s = " ${C2A_UBOOT_COMMON_FILES}"
 SRC_URI:append:v821 = " ${C2A_UBOOT_COMMON_FILES}"
@@ -81,7 +176,6 @@ C2A_UBOOT_V851_FILES = " \
     file://v851s_defconfig_staging \
     file://v851s_defconfig_staging_proper \
 "
-
 
 C2A_UBOOT_V821_FILES = " \
     file://v821/soc/0045-sunxi-common-soc-selection.patch \

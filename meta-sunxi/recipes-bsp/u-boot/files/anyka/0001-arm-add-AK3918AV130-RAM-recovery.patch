@@ -1,0 +1,346 @@
+Subject: [PATCH] arm: add AK3918AV130 USB BootROM RAM recovery
+
+Start mainline U-Boot after host DDR2 initialization and boot either a
+RAM FIT or a lightweight FIT read from SPI NOR.
+
+Upstream-Status: Inappropriate [CatPlay-specific recovery boot]
+
+---
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 93a0c66..986270c 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -630,6 +630,11 @@ config ARCH_AIROHA
+ 	help
+ 	  Support for the Airoha soc.
+ 
++config ARCH_AK3918
++	bool "Anyka AK3918AV130"
++	select SUPPORT_SPL
++	select CPU_ARM926EJS
++
+ config ARCH_AT91
+ 	bool "Atmel AT91"
+ 	select GPIO_EXTRA_HEADER
+@@ -2347,6 +2352,7 @@ source "arch/arm/mach-apple/Kconfig"
+ 
+ source "arch/arm/mach-aspeed/Kconfig"
+ 
++source "board/anyka/ak3918av130/Kconfig"
+ source "arch/arm/mach-at91/Kconfig"
+ 
+ source "arch/arm/mach-axiado/Kconfig"
+diff --git a/board/anyka/ak3918av130/Kconfig b/board/anyka/ak3918av130/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/Kconfig
+@@ -0,0 +1,13 @@
++if ARCH_AK3918
++
++config ANYKA_WIPE_BOOT0_TEST
++	bool "RAM-only one-shot boot0 erase test (NEVER production)"
++	depends on SPL
++
++config SYS_VENDOR
++	default "anyka"
++config SYS_BOARD
++	default "ak3918av130"
++config SYS_CONFIG_NAME
++	default "ak3918av130"
++endif
+diff --git a/board/anyka/ak3918av130/Makefile b/board/anyka/ak3918av130/Makefile
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0+
++obj-y += board.o anyka-hw.o
++ifdef CONFIG_XPL_BUILD
++obj-y += spl.o
++endif
++ccflags-y += -fno-delete-null-pointer-checks
+diff --git a/board/anyka/ak3918av130/board.c b/board/anyka/ak3918av130/board.c
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/board.c
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <asm/global_data.h>
++#include <asm/io.h>
++#include <linux/delay.h>
++#include "anyka-hw.h"
++#include <init.h>
++#include <linux/sizes.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++#define AK3918_TIMER_LOAD 0x21110000
++#define AK3918_TIMER_CTRL 0x21110008
++#define AK3918_TIMER_INT_EN 0x21110010
++#define AK3918_TIMER_DIV 0x21110014
++
++int timer_init(void)
++{
++	ak3918_enable_clocks_resets();
++	/* Do not inherit a running watchdog from BootROM. */
++	ak3918_disable_watchdog();
++	writel(0, AK3918_TIMER_CTRL);
++	writel(0, AK3918_TIMER_INT_EN);
++	writel(~0U, AK3918_TIMER_LOAD);
++	writel(1, AK3918_TIMER_DIV);
++	writel(1, AK3918_TIMER_CTRL);
++	return 0;
++}
++
++int dram_init(void)
++{
++	/* DDR was trained by BootROM (NOR) or recovery TPL (USB). */
++	gd->ram_size = SZ_64M;
++	return 0;
++}
++
++int board_init(void)
++{
++	return 0;
++}
++
++void reset_cpu(void)
++{
++	writel(0xaa000001, 0x080000e8);
++	while (1)
++		;
++}
++
++void board_quiesce_devices(void)
++{
++	ak3918_disable_usb();
++}
++
+diff --git a/include/configs/ak3918av130.h b/include/configs/ak3918av130.h
+new file mode 100644
+index 0000000..34081d6
+--- /dev/null
++++ b/include/configs/ak3918av130.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __AK3918AV130_H
++#define __AK3918AV130_H
++
++#define CFG_SYS_SDRAM_BASE 0x80000000
++#define CFG_SYS_TIMER_RATE 12000000
++#define CFG_SYS_TIMER_COUNTER 0x21110004
++
++#endif
+
+diff --git a/board/anyka/ak3918av130/anyka-hw.c b/board/anyka/ak3918av130/anyka-hw.c
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-hw.c
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include "anyka-hw.h"
++#ifndef ANYKA_RECOVERY_TPL
++#include <asm/io.h>
++#include <linux/delay.h>
++#include <anyka-sfc.h>
++#endif
++
++void ak3918_enable_clocks_resets(void)
++{
++	/* Same global gate/reset release as the SDK board lowlevel_init. */
++	ak_write32(AK_SYS_GATE, 0);
++	ak_write32(AK_SYS_RESET, 0);
++	(void)ak_read32(AK_SYS_RESET);
++}
++
++void ak3918_disable_watchdog(void)
++{
++	ak_write32(AK_SYS_WATCHDOG, AK_WATCHDOG_DISABLE);
++	/* SDK posted-write flush reads physical BootROM address zero.
++	 * Compile this bare-metal MMIO with -fno-delete-null-pointer-checks.
++	 */
++	(void)ak_read32(0);
++}
++
++#ifndef ANYKA_RECOVERY_TPL
++void ak3918_disable_usb(void)
++{
++	writeb(0, AK_MUSB + AK_MUSB_POWER);
++	writeb(0, AK_MUSB + AK_MUSB_DEVCTL);
++	ak_write32(AK_SYS_USB_CTRL,
++		   (ak_read32(AK_SYS_USB_CTRL) & ~AK_USB_PHY_MASK) | AK_USB_PHY_OFF);
++	(void)ak_read32(AK_SYS_USB_CTRL);
++	ak_write32(AK_SYS_RESET, ak_read32(AK_SYS_RESET) | AK_USB_GATE_RESET);
++	(void)ak_read32(AK_SYS_RESET);
++	ak_write32(AK_SYS_GATE, ak_read32(AK_SYS_GATE) | AK_USB_GATE_RESET);
++	(void)ak_read32(AK_SYS_GATE);
++	udelay(AK_USB_SETTLE_US);
++}
++
++int ak3918_wipe_boot0(void)
++{
++	return ak3918_sfc_erase_boot0();
++}
++#endif
+
+diff --git a/board/anyka/ak3918av130/anyka-hw.h b/board/anyka/ak3918av130/anyka-hw.h
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/anyka-hw.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef ANYKA_HW_H
++#define ANYKA_HW_H
++
++/* SYSCTRL: one means gated/asserted, zero enables/releases the line. */
++#define AK_SYS_GATE 0x0800001cUL
++#define AK_SYS_RESET 0x08000020UL
++/* USB_CTRL[2:0]: PHY state; bit 0 requests PHY power-off. */
++#define AK_SYS_USB_CTRL 0x08000058UL
++#define AK_USB_PHY_MASK 7U
++#define AK_USB_PHY_OFF 1U
++#define AK_USB_GATE_RESET (1U << 15)
++/* Watchdog control: 0xaa is the write key, bit 0 enables reset. */
++#define AK_SYS_WATCHDOG 0x080000e8UL
++#define AK_WATCHDOG_DISABLE 0xaa000000U
++/* MUSB byte registers: POWER.SOFTCONN and DEVCTL.SESSION, respectively. */
++#define AK_MUSB 0x20200000UL
++#define AK_MUSB_POWER 0x01UL
++#define AK_MUSB_DEVCTL 0x60UL
++/* Timer0 belongs to U-Boot; timer1 is borrowed/restored by DDR training. */
++#define AK_TIMER0 0x21110000UL
++#define AK_TIMER1 0x21111000UL
++#define AK_TIMER_LOAD 0x00UL
++#define AK_TIMER_VALUE 0x04UL
++#define AK_TIMER_CTRL 0x08UL
++#define AK_TIMER_DIV 0x14UL
++#define AK_TIMER_ENABLE 1U
++#define AK_TIMER_TICKS_PER_US 12U
++#define AK_TIMER_POLL_LIMIT 0x100000U
++#define AK_USB_SETTLE_US 5000U
++
++static inline __attribute__((always_inline))
++unsigned int ak_read32(unsigned long address)
++{
++	return *(volatile unsigned int *)address;
++}
++
++static inline __attribute__((always_inline))
++void ak_write32(unsigned long address, unsigned int value)
++{
++	*(volatile unsigned int *)address = value;
++}
++
++void ak3918_enable_clocks_resets(void);
++void ak3918_disable_watchdog(void);
++void ak3918_disable_usb(void);
++int ak3918_wipe_boot0(void);
++#endif
+
+diff --git a/board/anyka/ak3918av130/spl.c b/board/anyka/ak3918av130/spl.c
+new file mode 100644
+--- /dev/null
++++ b/board/anyka/ak3918av130/spl.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <asm/cache.h>
++#include <asm/io.h>
++#include <linux/iopoll.h>
++#include <asm/global_data.h>
++#include <cpu_func.h>
++#include <hang.h>
++#include <init.h>
++#include <linux/sizes.h>
++#include <spl.h>
++#include "anyka-hw.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++
++void board_init_f(ulong unused)
++{
++	/* ARM crt0 owns GD and clears BSS after returning from this function. */
++	timer_init();
++	gd->ram_base = 0x80000000;
++	gd->ram_size = SZ_64M;
++	dram_init_banksize();
++	if (spl_early_init())
++		hang();
++	if (IS_ENABLED(CONFIG_ANYKA_WIPE_BOOT0_TEST) && ak3918_wipe_boot0())
++		hang();
++}
++
++/* The generic bank hook waits for relocation. SPL already knows its DRAM. */
++void dram_bank_mmu_setup(int bank)
++{
++	ulong section;
++
++	if (bank)
++		return;
++	/* The default map leaves MMIO and the top section holding the TLB
++	 * uncached. SPL text, heap and the FIT destinations are below it.
++	 */
++	for (section = gd->ram_base >> MMU_SECTION_SHIFT;
++	     section < (gd->arch.tlb_addr >> MMU_SECTION_SHIFT); section++)
++		set_section_dcache(section, DCACHE_WRITEBACK);
++}
++
++/* Same 800 MHz PLL2 profile as Linux; CPU/DDR use the separate PLL1.
++ * Raise peripheral dividers before PLL2 so GCLK and SFC PHY stay <=200 MHz.
++ * Normal boot calls this before peripheral consumers, after DDR training.
++ */
++static void ak3918_prepare_pll2(void)
++{
++	const ulong pll1 = 0x08000004, pll2 = 0x08000008;
++	const ulong sfc = 0x0800000c, bw = 0x080000e0;
++	u32 value;
++
++	if (readl_poll_timeout(pll1, value, !(value & BIT(28)), 1000))
++		hang();
++	if (readl_poll_timeout(pll2, value, !(value & BIT(25)), 1000))
++		hang();
++	value = readl(pll2);
++	if (((value >> 23) & 3) < 1) {
++		value = (value & ~GENMASK(24, 23)) | BIT(23);
++		writel(value, pll2);
++		writel(value | BIT(25), pll2);
++		if (readl_poll_timeout(pll2, value, !(value & BIT(25)), 1000))
++			hang();
++	}
++	value = readl(sfc) & ~BIT(18);
++	writel(value, sfc);
++	if (readl_poll_timeout(sfc, value, !(value & BIT(19)), 1000))
++		hang();
++	value = (value & ~GENMASK(17, 10)) | (3 << 10);
++	writel(value, sfc);
++	writel(value | BIT(19), sfc);
++	if (readl_poll_timeout(sfc, value, !(value & BIT(19)), 1000))
++		hang();
++	/* NR=3, NF=200, OD=2: 24 MHz * 200 / 3 / 2 = 800 MHz. */
++	value = readl(pll2) & ~GENMASK(22, 0);
++	writel(value | 199 | (2 << 13) | BIT(19), pll2);
++	value = readl(bw);
++	writel((value & ~GENMASK(11, 0)) | 32, bw);
++	value = readl(pll1);
++	writel(value | BIT(28), pll1);
++	if (readl_poll_timeout(pll1, value, !(value & BIT(28)), 1000))
++		hang();
++}
++
++void spl_board_init(void)
++{
++	ak3918_prepare_pll2();
++	gd->relocaddr = gd->ram_base + gd->ram_size;
++	if (arm_reserve_mmu())
++		hang();
++	invalidate_dcache_all();
++	dcache_enable();
++}
++
++u32 spl_boot_device(void) { return BOOT_DEVICE_SPI; }
++int spl_start_uboot(void) { return 0; }
++
++void spl_board_prepare_for_linux(void)
++{
++	ak3918_disable_watchdog();
++	ak3918_disable_usb();
++}
