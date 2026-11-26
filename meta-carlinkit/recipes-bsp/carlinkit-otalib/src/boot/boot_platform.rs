@@ -13,6 +13,7 @@ pub enum BootPlatform {
     Ingenic,
     V821,
     V851,
+    Anyka,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -277,7 +278,17 @@ impl BootPlatform {
         }
     }
 
-    pub fn is_v851() -> bool {
+    fn boot_params_anyka() -> Boot<'static> {
+        let mut boot = Self::boot_params_v821();
+        boot.main_udc = "musb-hdrc.0.auto";
+        boot.mfi_bus = "0";
+        boot.main_rs_name = Some("20200000.usb");
+        boot.main_role_switch = "20200000.usb";
+        boot.platform = BootPlatform::Anyka;
+        boot
+    }
+
+    fn device_tree_matches(compatibles: &[&[u8]]) -> bool {
         for path in [
             "/proc/device-tree/compatible",
             "/sys/firmware/devicetree/base/compatible",
@@ -289,15 +300,19 @@ impl BootPlatform {
             let Ok(len) = fd.read(&mut bytes) else {
                 continue;
             };
-            if bytes[..len].split(|byte| *byte == 0).any(|compat| {
-                compat == b"allwinner,sun8i-v853"
-                    || compat == b"catplay,v851s3-aic8800d80"
-                    || compat == b"catplay,v851s3-aic8800d80-recov"
-            }) {
+            if bytes[..len].split(|byte| *byte == 0).any(|compat| compatibles.contains(&compat)) {
                 return true;
             }
         }
         false
+    }
+
+    pub fn is_v851() -> bool {
+        Self::device_tree_matches(&[
+            b"allwinner,sun8i-v853",
+            b"catplay,v851s3-aic8800d80",
+            b"catplay,v851s3-aic8800d80-recov",
+        ])
     }
 
     pub fn params(&self) -> Boot<'static> {
@@ -306,6 +321,7 @@ impl BootPlatform {
             BootPlatform::Ingenic => Self::boot_params_ultra(),
             BootPlatform::V821 => Self::boot_params_v821(),
             BootPlatform::V851 => Self::boot_params_v851(),
+            BootPlatform::Anyka => Self::boot_params_anyka(),
         }
     }
 
@@ -315,6 +331,10 @@ impl BootPlatform {
 
         if Self::is_v851() {
             return BootPlatform::V851;
+        }
+
+        if Self::device_tree_matches(&[b"anyka,ak3918av130"]) {
+            return BootPlatform::Anyka;
         }
 
         match Flash::is_ultra() {

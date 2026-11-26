@@ -6,11 +6,53 @@ pub struct BootParams {
     pub boot_delay: u32,
     /// Enter USB BootROM by softbricking boot0 before a normal reboot.
     pub fel_reboot_via_softbrick: bool,
+    /// MMC host module to probe asynchronously on Anyka.
+    pub mmc_async_probe: Option<heapless::String<128>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::BootParams;
+
+    #[test]
+    fn reads_mmc_async_probe_module_name() {
+        let root =
+            std::env::temp_dir().join(std::format!("catplay-mmc-probe-{}", std::process::id()));
+        let node = root.join("boot-params");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(node.join("compatible"), b"catplay,boot-params\0").unwrap();
+        let path = root.to_str().unwrap();
+        assert!(
+            BootParams::load_from_root(path)
+                .unwrap()
+                .mmc_async_probe
+                .is_none()
+        );
+        std::fs::write(node.join("mmc-async-probe"), b" ak3918-mmc\0").unwrap();
+        assert_eq!(
+            BootParams::load_from_root(path)
+                .unwrap()
+                .mmc_async_probe
+                .as_deref(),
+            Some("ak3918-mmc")
+        );
+        for invalid in [
+            std::vec![],
+            b"\0".to_vec(),
+            b"a\0b\0".to_vec(),
+            std::vec![b'x'; 130],
+            std::vec![255, 0],
+        ] {
+            std::fs::write(node.join("mmc-async-probe"), invalid).unwrap();
+            assert!(
+                BootParams::load_from_root(path)
+                    .unwrap()
+                    .mmc_async_probe
+                    .is_none()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn softbrick_reboot_tag_uses_property_presence() {
@@ -116,9 +158,36 @@ impl BootParams {
         let path = heapless::format!(256; "{root}/boot-params/fel-reboot-via-softbrick").ok()?;
         let fel_reboot_via_softbrick = SmallFd::open_readonly(&path).is_ok();
 
+        let mmc_async_probe = (|| {
+            let path = heapless::format!(256; "{root}/boot-params/mmc-async-probe").ok()?;
+            let fd = SmallFd::open_readonly(&path).ok()?;
+            let mut bytes = [0; 130];
+            let mut len = 0;
+            while len < bytes.len() {
+                let n = fd.read(&mut bytes[len..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                len += n;
+            }
+            let value = bytes[..len].strip_suffix(&[0]).unwrap_or(&bytes[..len]);
+            let value = core::str::from_utf8(value).ok()?.trim();
+            if value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return None;
+            }
+            let mut module = heapless::String::new();
+            module.push_str(value).ok()?;
+            Some(module)
+        })();
+
         Some(Self {
             boot_delay,
             fel_reboot_via_softbrick,
+            mmc_async_probe,
         })
     }
 }

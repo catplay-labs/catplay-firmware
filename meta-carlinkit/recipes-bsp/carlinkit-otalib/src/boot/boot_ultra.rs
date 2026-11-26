@@ -55,6 +55,18 @@ impl BootUltra {
 
                 v.params()
             }
+            v @ BootPlatform::Anyka => {
+                dmesg!("[boot] Platform: Anyka AK3918");
+                let params = BootParams::load();
+                if let Some(module) = params.mmc_async_probe.as_deref() {
+                    if let Some(_fork_guard) = SystemUtil::fork_guard() {
+                        dmesg!("[boot] Modprobing {}", module);
+                        let _ = ModprobeUtil::modprobe(module);
+                        dmesg!("[boot] Finished modprobing {}", module);
+                    }
+                }
+                v.params()
+            }
             v @ BootPlatform::V851 => {
                 dmesg!("[boot] Platform: V851S");
                 if let Some(_fork_guard) = SystemUtil::fork_guard() {
