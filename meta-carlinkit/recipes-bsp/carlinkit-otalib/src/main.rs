@@ -379,8 +379,15 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             println!("Failed...should not reach here");
         }
         "gadget" => {
-            let boot = BootPlatform::detect().params();
-            RecoveryGadget::start_best_effort(boot.main_udc, boot.main_role_switch);
+            let params = BootParams::load();
+            let hardware = match params.hardware() {
+                Ok(hardware) => hardware,
+                Err(err) => {
+                    println!("{err}");
+                    return 1;
+                }
+            };
+            RecoveryGadget::start_best_effort(&hardware.main_udc, &hardware.main_role_switch);
             println!("... recovery gadget was started if possible");
         }
         "ultraboot" => {

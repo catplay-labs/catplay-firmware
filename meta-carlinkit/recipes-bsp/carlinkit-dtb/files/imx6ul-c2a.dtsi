@@ -9,6 +9,16 @@
 	model = "Carlinkit C2A i.MX6ULL (Jailbreak)";
 	compatible = "fsl,imx6ull";
 
+	boot-params {
+		compatible = "catplay,boot-params";
+		main-udc = "ci_hdrc.1";
+		main-role-switch = "ci_hdrc.1";
+		extra-udc = "ci_hdrc.0";
+		extra-role-switch = "ci_hdrc.0";
+		mfi-bus = <1>;
+		mfi-addr = <0x11>;
+	};
+
 	chosen {
 		stdout-path = &uart1;
 		bootargs = C2A_BOOTARGS;

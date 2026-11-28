@@ -6,8 +6,19 @@ pub struct BootParams {
     pub boot_delay: u32,
     /// Enter USB BootROM by softbricking boot0 before a normal reboot.
     pub fel_reboot_via_softbrick: bool,
-    /// MMC host module to probe asynchronously on Anyka.
+    /// MMC host module to probe asynchronously.
     pub mmc_async_probe: Option<heapless::String<128>>,
+    hardware: Option<BootHardware>,
+}
+
+/// Board wiring read exclusively from the DT boot-params node.
+pub struct BootHardware {
+    pub main_udc: heapless::String<64>,
+    pub main_role_switch: heapless::String<64>,
+    pub extra_udc: Option<heapless::String<64>>,
+    pub extra_role_switch: Option<heapless::String<64>>,
+    pub mfi_bus: u32,
+    pub mfi_dev_addr: u32,
 }
 
 #[cfg(test)]
@@ -163,6 +174,12 @@ impl BootParams {
         Some(u32::from_be_bytes(bytes[..len].try_into().ok()?))
     }
 
+    pub fn hardware(&self) -> Result<&BootHardware, &'static str> {
+        self.hardware
+            .as_ref()
+            .ok_or("missing or invalid DT USB/MFi boot parameters")
+    }
+
     pub fn load() -> Self {
         for root in ["/proc/device-tree", "/sys/firmware/devicetree/base"] {
             if let Some(params) = Self::load_from_root(root) {
@@ -193,10 +210,37 @@ impl BootParams {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         });
 
+        let hardware = (|| {
+            let name = |property| {
+                Self::read_string::<64>(root, property).filter(|value| {
+                    value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                })
+            };
+            let optional = |property| {
+                let path = heapless::format!(256; "{root}/boot-params/{property}").ok()?;
+                if SmallFd::open_readonly(&path).is_ok() {
+                    Some(Some(name(property)?))
+                } else {
+                    Some(None)
+                }
+            };
+            Some(BootHardware {
+                main_udc: name("main-udc")?,
+                main_role_switch: name("main-role-switch")?,
+                extra_udc: optional("extra-udc")?,
+                extra_role_switch: optional("extra-role-switch")?,
+                mfi_bus: Self::read_int(root, "mfi-bus")?,
+                mfi_dev_addr: Self::read_int(root, "mfi-addr").filter(|addr| *addr <= 0x7f)?,
+            })
+        })();
+
         Some(Self {
             boot_delay,
             fel_reboot_via_softbrick,
             mmc_async_probe,
+            hardware,
         })
     }
 }
@@ -238,6 +282,106 @@ mod reader_tests {
             std::fs::write(node.join("value"), invalid).unwrap();
             assert!(BootParams::read_int(path, "value").is_none());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod hardware_tests {
+    use super::BootParams;
+    #[test]
+    fn dt_is_the_only_hardware_source() {
+        let root =
+            std::env::temp_dir().join(std::format!("catplay-dt-hardware-{}", std::process::id()));
+        let node = root.join("boot-params");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(node.join("compatible"), b"catplay,boot-params\0").unwrap();
+        let path = root.to_str().unwrap();
+        assert!(
+            BootParams::load_from_root(path)
+                .unwrap()
+                .hardware()
+                .is_err()
+        );
+        for (key, value) in [
+            ("main-udc", "custom.udc"),
+            ("main-role-switch", "custom.role"),
+        ] {
+            std::fs::write(node.join(key), std::format!("{value}\0")).unwrap();
+        }
+        std::fs::write(node.join("mfi-bus"), 7u32.to_be_bytes()).unwrap();
+        std::fs::write(node.join("mfi-addr"), 0x12u32.to_be_bytes()).unwrap();
+        let params = BootParams::load_from_root(path).unwrap();
+        let hw = params.hardware().unwrap();
+        assert_eq!(hw.main_udc, "custom.udc");
+        assert_eq!(hw.main_role_switch, "custom.role");
+        assert_eq!(hw.mfi_bus, 7);
+        assert_eq!(hw.mfi_dev_addr, 0x12);
+        assert_eq!(hw.extra_udc.as_deref(), None);
+        assert_eq!(hw.extra_role_switch.as_deref(), None);
+        for (key, value) in [
+            ("extra-udc", "extra.udc"),
+            ("extra-role-switch", "extra.role"),
+        ] {
+            std::fs::write(node.join(key), std::format!("{value}\0")).unwrap();
+        }
+        let params = BootParams::load_from_root(path).unwrap();
+        let hw = params.hardware().unwrap();
+        assert_eq!(hw.extra_udc.as_deref(), Some("extra.udc"));
+        assert_eq!(hw.extra_role_switch.as_deref(), Some("extra.role"));
+        for property in ["extra-udc", "extra-role-switch"] {
+            let file = node.join(property);
+            let original = std::fs::read(&file).unwrap();
+            for invalid in [&b"\0"[..], b"a\0b\0", b"bad name\0", b"\xff\0"] {
+                std::fs::write(&file, invalid).unwrap();
+                assert!(
+                    BootParams::load_from_root(path)
+                        .unwrap()
+                        .hardware()
+                        .is_err()
+                );
+            }
+            std::fs::write(&file, original).unwrap();
+        }
+        std::fs::write(node.join("mfi-addr"), 0x7fu32.to_be_bytes()).unwrap();
+        assert_eq!(
+            BootParams::load_from_root(path)
+                .unwrap()
+                .hardware()
+                .unwrap()
+                .mfi_dev_addr,
+            0x7f
+        );
+        for value in [std::vec![0, 0, 0], 128u32.to_be_bytes().to_vec()] {
+            std::fs::write(node.join("mfi-addr"), value).unwrap();
+            assert!(
+                BootParams::load_from_root(path)
+                    .unwrap()
+                    .hardware()
+                    .is_err()
+            );
+        }
+        std::fs::write(node.join("mfi-addr"), 0x12u32.to_be_bytes()).unwrap();
+        for key in ["main-udc", "main-role-switch", "mfi-bus", "mfi-addr"] {
+            let file = node.join(key);
+            let original = std::fs::read(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert!(
+                BootParams::load_from_root(path)
+                    .unwrap()
+                    .hardware()
+                    .is_err(),
+                "missing {key}"
+            );
+            std::fs::write(file, original).unwrap();
+        }
+        std::fs::write(node.join("main-udc"), b"bad name\0").unwrap();
+        assert!(
+            BootParams::load_from_root(path)
+                .unwrap()
+                .hardware()
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

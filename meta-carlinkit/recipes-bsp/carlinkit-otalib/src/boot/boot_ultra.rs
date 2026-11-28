@@ -27,37 +27,38 @@ impl BootUltra {
     pub fn boot_early() {
         Watchdog::start_best_effort();
 
-        let boot = match BootPlatform::detect() {
-            v @ BootPlatform::Imx => {
-                dmesg!("[boot] Platform: IMX6");
-                ImxBootUtil::setup_usb();
+        let params = BootParams::load();
+        let platform = BootPlatform::detect();
+        dmesg!("[boot] Platform: {platform:?}");
+        let boot = match platform.params(&params) {
+            Ok(boot) => boot,
+            Err(err) => {
+                dmesg!("[boot] {err}");
+                return;
+            }
+        };
+        match platform {
+            BootPlatform::Imx => {
+                ImxBootUtil::setup_usb(boot.hardware);
                 ImxBootUtil::setup_charger();
                 ImxBootUtil::setup_rgb();
-                v.params()
             }
-            v @ BootPlatform::Ingenic => {
-                dmesg!("[boot] Platform: Ingenic/Ultra");
+            BootPlatform::Ingenic => {
                 let _ = SystemUtil::write_file("/sys/class/leds/blue/brightness", "1");
                 if let Some(_fork_guard) = SystemUtil::fork_guard() {
                     dmesg!("[boot] Modprobing jz4740_mmc");
                     let _ = ModprobeUtil::modprobe("jz4740_mmc");
                     dmesg!("[boot] Finished modprobing jz4740_mmc");
                 }
-                v.params()
             }
-            v @ BootPlatform::V821 => {
-                dmesg!("[boot] Platform: V821 beta");
+            BootPlatform::V821 | BootPlatform::V851 => {
                 if let Some(_fork_guard) = SystemUtil::fork_guard() {
                     dmesg!("[boot] Modprobing sunxi-mmc");
                     let _ = ModprobeUtil::modprobe("sunxi-mmc");
                     dmesg!("[boot] Finished modprobing sunxi-mmc");
                 }
-
-                v.params()
             }
-            v @ BootPlatform::Anyka => {
-                dmesg!("[boot] Platform: Anyka AK3918");
-                let params = BootParams::load();
+            BootPlatform::Anyka => {
                 if let Some(module) = params.mmc_async_probe.as_deref() {
                     if let Some(_fork_guard) = SystemUtil::fork_guard() {
                         dmesg!("[boot] Modprobing {}", module);
@@ -65,18 +66,8 @@ impl BootUltra {
                         dmesg!("[boot] Finished modprobing {}", module);
                     }
                 }
-                v.params()
             }
-            v @ BootPlatform::V851 => {
-                dmesg!("[boot] Platform: V851S");
-                if let Some(_fork_guard) = SystemUtil::fork_guard() {
-                    dmesg!("[boot] Modprobing sunxi-mmc");
-                    let _ = ModprobeUtil::modprobe("sunxi-mmc");
-                    dmesg!("[boot] Finished modprobing sunxi-mmc");
-                }
-                v.params()
-            }
-        };
+        }
 
         let target = boot.target;
 
@@ -89,7 +80,7 @@ impl BootUltra {
         }
 
         let g_iphone_start_delay = u64::from(persist_config.g_iphone_start_delay.unwrap_or(0))
-            + u64::from(BootParams::load().boot_delay);
+            + u64::from(params.boot_delay);
 
         let ssid = persist_config.wifi_ssid("_AP");
         let ssid_p2p = persist_config.wifi_ssid("_P2P");
@@ -200,10 +191,7 @@ impl BootUltra {
 
         let mut recovery_gadget_started = false;
         let g_iphone_params = if target == BootTarget::CatPlay {
-            Some(match boot.main_rs_name {
-                Some(rs_name) => format!(256; "udc_name={} device_name=default rs_name={}", boot.main_udc, rs_name),
-                None => format!(256; "udc_name={} device_name=default", boot.main_udc),
-            }.expect("g_iphone args too long"))
+            format!(256; "udc_name={} device_name=default rs_name={}", boot.hardware.main_udc, boot.hardware.main_role_switch).ok()
         } else {
             None
         };
@@ -222,7 +210,10 @@ impl BootUltra {
             }
         } else if target == BootTarget::Recovery {
             dmesg!("[boot] Starting USB recovery gadget");
-            RecoveryGadget::start_best_effort(boot.main_udc, boot.main_role_switch);
+            RecoveryGadget::start_best_effort(
+                &boot.hardware.main_udc,
+                &boot.hardware.main_role_switch,
+            );
             recovery_gadget_started = true;
         }
 
@@ -253,10 +244,10 @@ impl BootUltra {
                 wlan_dev: if boot.p2p_catplay { p2p0 } else { wlan0 },
                 hci_dev: hci0,
                 name,
-                udc: boot.main_udc,
-                udc_extra: boot.extra_udc,
-                mfi_bus: boot.mfi_bus,
-                mfi_dev_addr: boot.mfi_dev_addr,
+                udc: &boot.hardware.main_udc,
+                udc_extra: boot.hardware.extra_udc.as_deref(),
+                mfi_bus: boot.hardware.mfi_bus,
+                mfi_dev_addr: boot.hardware.mfi_dev_addr,
                 disable_gadget: false,
                 channel: Some(channel),
             };
@@ -353,7 +344,10 @@ impl BootUltra {
             false => {
                 dmesg!("[boot] Failed radio start; starting USB recovery gadget");
                 if !recovery_gadget_started {
-                    RecoveryGadget::start_best_effort(boot.main_udc, boot.main_role_switch);
+                    RecoveryGadget::start_best_effort(
+                        &boot.hardware.main_udc,
+                        &boot.hardware.main_role_switch,
+                    );
                 }
             }
         }
@@ -370,7 +364,10 @@ impl BootUltra {
             });
             if test.is_err() {
                 dmesg!("[boot] Hostapd has crashed post-start! Starting recovery...");
-                RecoveryGadget::start_best_effort(boot.main_udc, boot.main_role_switch);
+                RecoveryGadget::start_best_effort(
+                    &boot.hardware.main_udc,
+                    &boot.hardware.main_role_switch,
+                );
             } else {
                 dmesg!("[boot] Hostapd seems stable, no need to start recovery")
             }

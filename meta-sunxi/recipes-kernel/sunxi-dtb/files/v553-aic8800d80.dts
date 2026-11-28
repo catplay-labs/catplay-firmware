@@ -10,6 +10,10 @@
 
 	boot-params {
 		compatible = "catplay,boot-params";
+		main-udc = "musb-hdrc.2.auto";
+		main-role-switch = "4100000.usb";
+		mfi-bus = <3>;
+		mfi-addr = <0x10>;
 		boot-delay = <4>; /* seconds, added to the persist startup delay */
 	};
 

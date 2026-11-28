@@ -9,6 +9,10 @@
 
 	boot-params {
 		compatible = "catplay,boot-params";
+		main-udc = "musb-hdrc.0.auto";
+		main-role-switch = "20200000.usb";
+		mfi-bus = <0>;
+		mfi-addr = <0x11>;
 		fel-reboot-via-softbrick;
 		mmc-async-probe = "ak3918-mmc";
 	};

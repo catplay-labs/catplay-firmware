@@ -1,3 +1,4 @@
+use super::boot_params::{BootHardware, BootParams};
 use crate::{
     Flash, Radio, dmesg,
     modprobe_util::{ModprobeError, ModprobeUtil},
@@ -8,6 +9,7 @@ use heapless::{String, Vec};
 const READAHEAD_PATH_LEN: usize = 512;
 const READAHEAD_PATHS_MAX: usize = 24;
 
+#[derive(Debug)]
 pub enum BootPlatform {
     Imx,
     Ingenic,
@@ -24,14 +26,8 @@ pub enum BootTarget {
 
 pub struct Boot<'a> {
     pub target: BootTarget,
-    pub main_udc: &'a str,
-    // Optional g_iphone override; None preserves its legacy UDC mapping.
-    pub main_rs_name: Option<&'a str>,
-    pub main_role_switch: &'a str,
-    pub extra_udc: Option<&'a str>,
+    pub hardware: &'a BootHardware,
     pub readahead: Vec<String<READAHEAD_PATH_LEN>, READAHEAD_PATHS_MAX>,
-    pub mfi_bus: &'a str,
-    pub mfi_dev_addr: &'a str,
     pub sysctls: &'a [(&'a str, &'a str)],
     pub platform: BootPlatform,
 
@@ -76,23 +72,21 @@ fn read_boot_target_from_cmdline() -> BootTarget {
     }
 }
 
-fn push_readahead_path(out: &mut Vec<String<READAHEAD_PATH_LEN>, READAHEAD_PATHS_MAX>, path: &str) -> Result<(), &'static str> {
+fn push_readahead_path(
+    out: &mut Vec<String<READAHEAD_PATH_LEN>, READAHEAD_PATHS_MAX>,
+    path: &str,
+) -> Result<(), &'static str> {
     let mut owned = String::new();
     owned.push_str(path).map_err(|_| "path too long")?;
     out.push(owned).map_err(|_| "too many paths")
 }
 
 impl BootPlatform {
-    pub fn boot_params_imx() -> Boot<'static> {
+    pub fn boot_params_imx(hardware: &BootHardware) -> Boot<'_> {
         Boot {
             target: read_boot_target_from_cmdline(),
-            main_udc: "ci_hdrc.1",
-            main_rs_name: None,
-            main_role_switch: "ci_hdrc.1",
-            extra_udc: Some("ci_hdrc.0"),
+            hardware,
             readahead: Vec::new(),
-            mfi_bus: "1",
-            mfi_dev_addr: "0x11",
             sysctls: &[
                 ("net.ipv4.tcp_rmem", "4096 262144 16777216"),
                 ("net.ipv4.tcp_wmem", "4096 262144 16777216"),
@@ -102,10 +96,8 @@ impl BootPlatform {
                 ("net.core.wmem_default", "2097152"),
                 ("net.ipv4.tcp_moderate_rcvbuf", "1"),
                 ("net.ipv4.tcp_low_latency", "1"),
-
                 ("vm.dirty_expire_centisecs", "100"),
-                ("vm.dirty_writeback_centisecs", "100")
-
+                ("vm.dirty_writeback_centisecs", "100"),
             ],
             platform: BootPlatform::Imx,
 
@@ -116,7 +108,7 @@ impl BootPlatform {
         }
     }
 
-    pub fn boot_params_ultra() -> Boot<'static> {
+    pub fn boot_params_ultra(hardware: &BootHardware) -> Boot<'_> {
         let mut readahead = Vec::new();
         for m in ["aic8800_bsp", "aic8800_fdrv"] {
             if let Err(err) = ModprobeUtil::for_each_dependency_module_path(m, |path| {
@@ -147,13 +139,8 @@ impl BootPlatform {
 
         Boot {
             target: read_boot_target_from_cmdline(),
-            main_udc: "13500000.usb",
-            main_rs_name: None,
-            main_role_switch: "13500000.usb",
-            extra_udc: None,
+            hardware,
             readahead,
-            mfi_bus: "0",
-            mfi_dev_addr: "0x10",
             sysctls: &[
                 ("net.core.netdev_max_backlog", "512"),
                 ("net.ipv4.tcp_moderate_rcvbuf", "1"),
@@ -166,15 +153,14 @@ impl BootPlatform {
                 ("vm.swappiness", "10"),
                 ("vm.vfs_cache_pressure", "500"),
                 ("vm.page-cluster", "0"),
-
                 ("vm.dirty_expire_centisecs", "100"),
-                ("vm.dirty_writeback_centisecs", "100")
+                ("vm.dirty_writeback_centisecs", "100"),
             ],
             platform: BootPlatform::Ingenic,
 
             // Disable AIC8800 P2P for now. Why?
             // Because testing shows iOS is slightly(~1-2s) slower to discover it
-            // and the stability level is exactly the same as with a normal hotspot. 
+            // and the stability level is exactly the same as with a normal hotspot.
             p2p_allow: false,
             p2p_whitelist: &[Radio::AIC8800D80],
             p2p_catplay: false,
@@ -182,7 +168,7 @@ impl BootPlatform {
         }
     }
 
-    pub fn boot_params_v821() -> Boot<'static> {
+    pub fn boot_params_v821(hardware: &BootHardware) -> Boot<'_> {
         let mut readahead = Vec::new();
         for m in ["aic8800_bsp", "aic8800_fdrv"] {
             if let Err(err) = ModprobeUtil::for_each_dependency_module_path(m, |path| {
@@ -213,13 +199,8 @@ impl BootPlatform {
 
         Boot {
             target: read_boot_target_from_cmdline(),
-            main_udc: "musb-hdrc.1.auto",
-            main_rs_name: None,
-            main_role_switch: "44100000.usb",
-            extra_udc: None,
+            hardware,
             readahead,
-            mfi_bus: "1",
-            mfi_dev_addr: "0x11",
             sysctls: &[
                 ("net.core.netdev_max_backlog", "512"),
                 ("net.ipv4.tcp_moderate_rcvbuf", "1"),
@@ -232,9 +213,8 @@ impl BootPlatform {
                 ("vm.swappiness", "10"),
                 ("vm.vfs_cache_pressure", "500"),
                 ("vm.page-cluster", "0"),
-
                 ("vm.dirty_expire_centisecs", "100"),
-                ("vm.dirty_writeback_centisecs", "100")
+                ("vm.dirty_writeback_centisecs", "100"),
             ],
             platform: BootPlatform::V821,
 
@@ -245,16 +225,11 @@ impl BootPlatform {
         }
     }
 
-    pub fn boot_params_v851() -> Boot<'static> {
+    pub fn boot_params_v851(hardware: &BootHardware) -> Boot<'_> {
         Boot {
             target: read_boot_target_from_cmdline(),
-            main_udc: "musb-hdrc.2.auto",
-            main_rs_name: Some("4100000.usb"),
-            main_role_switch: "4100000.usb",
-            extra_udc: None,
+            hardware,
             readahead: Vec::new(),
-            mfi_bus: "3",
-            mfi_dev_addr: "0x10",
             sysctls: &[
                 ("net.core.netdev_max_backlog", "512"),
                 ("net.ipv4.tcp_moderate_rcvbuf", "1"),
@@ -278,12 +253,8 @@ impl BootPlatform {
         }
     }
 
-    fn boot_params_anyka() -> Boot<'static> {
-        let mut boot = Self::boot_params_v821();
-        boot.main_udc = "musb-hdrc.0.auto";
-        boot.mfi_bus = "0";
-        boot.main_rs_name = Some("20200000.usb");
-        boot.main_role_switch = "20200000.usb";
+    fn boot_params_anyka(hardware: &BootHardware) -> Boot<'_> {
+        let mut boot = Self::boot_params_v821(hardware);
         boot.platform = BootPlatform::Anyka;
         boot
     }
@@ -300,7 +271,10 @@ impl BootPlatform {
             let Ok(len) = fd.read(&mut bytes) else {
                 continue;
             };
-            if bytes[..len].split(|byte| *byte == 0).any(|compat| compatibles.contains(&compat)) {
+            if bytes[..len]
+                .split(|byte| *byte == 0)
+                .any(|compat| compatibles.contains(&compat))
+            {
                 return true;
             }
         }
@@ -315,14 +289,15 @@ impl BootPlatform {
         ])
     }
 
-    pub fn params(&self) -> Boot<'static> {
-        match self {
-            BootPlatform::Imx => Self::boot_params_imx(),
-            BootPlatform::Ingenic => Self::boot_params_ultra(),
-            BootPlatform::V821 => Self::boot_params_v821(),
-            BootPlatform::V851 => Self::boot_params_v851(),
-            BootPlatform::Anyka => Self::boot_params_anyka(),
-        }
+    pub fn params<'a>(&self, params: &'a BootParams) -> Result<Boot<'a>, &'static str> {
+        let hardware = params.hardware()?;
+        Ok(match self {
+            BootPlatform::Imx => Self::boot_params_imx(hardware),
+            BootPlatform::Ingenic => Self::boot_params_ultra(hardware),
+            BootPlatform::V821 => Self::boot_params_v821(hardware),
+            BootPlatform::V851 => Self::boot_params_v851(hardware),
+            BootPlatform::Anyka => Self::boot_params_anyka(hardware),
+        })
     }
 
     pub fn detect() -> Self {

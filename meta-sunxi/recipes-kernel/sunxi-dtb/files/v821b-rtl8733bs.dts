@@ -10,6 +10,14 @@
 	model = "Wooboobox V821B-compatible dongle";
 	compatible = "allwinner,v821b", "allwinner,v821", "allwinner,sun300iw1p1";
 
+	boot-params {
+		compatible = "catplay,boot-params";
+		main-udc = "musb-hdrc.1.auto";
+		main-role-switch = "44100000.usb";
+		mfi-bus = <1>;
+		mfi-addr = <0x11>;
+	};
+
 	chosen {
 		bootargs = C2A_BOOTARGS;
 	};

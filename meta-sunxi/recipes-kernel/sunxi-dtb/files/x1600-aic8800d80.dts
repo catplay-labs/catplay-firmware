@@ -10,6 +10,14 @@
 
 	model = "Carlinkit Mini Ultra (AX1800M)";
 
+	boot-params {
+		compatible = "catplay,boot-params";
+		main-udc = "13500000.usb";
+		main-role-switch = "13500000.usb";
+		mfi-bus = <0>;
+		mfi-addr = <0x10>;
+	};
+
 	cpu_opp_table: opp-table {
 		compatible = "operating-points-v2";
 

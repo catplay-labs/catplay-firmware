@@ -11,8 +11,8 @@ pub struct CatplayConfig<'a> {
     pub name: &'a str,
     pub udc: &'a str,
     pub udc_extra: Option<&'a str>,
-    pub mfi_bus: &'a str,
-    pub mfi_dev_addr: &'a str,
+    pub mfi_bus: u32,
+    pub mfi_dev_addr: u32,
     pub disable_gadget: bool,
 }
 
@@ -36,7 +36,7 @@ impl<'a> CatplayConfig<'a> {
 
         pushf!("[mfi.i2c]\n");
         pushf!("bus_offset = {}\n", self.mfi_bus);
-        pushf!("dev_addr = {}\n", self.mfi_dev_addr);
+        pushf!("dev_addr = 0x{:02x}\n", self.mfi_dev_addr);
         pushf!("timeout_ms = 1000\n\n");
 
         pushf!("[mfi.server]\n");
@@ -62,7 +62,10 @@ impl<'a> CatplayConfig<'a> {
         pushf!("\n");
 
         pushf!("[gadget]\n");
-        pushf!("enabled = {}\n", if self.disable_gadget { "false" } else { "true" });
+        pushf!(
+            "enabled = {}\n",
+            if self.disable_gadget { "false" } else { "true" }
+        );
         pushf!("pinned = false\n");
         if let Some(udc_extra) = self.udc_extra {
             pushf!("udc_extra = \"{udc_extra}\"\n");
@@ -83,8 +86,8 @@ fn format_catplay() {
         name: "name",
         udc: "udc",
         udc_extra: None,
-        mfi_bus: "0",
-        mfi_dev_addr: "0x10",
+        mfi_bus: 0,
+        mfi_dev_addr: 0x10,
         disable_gadget: false,
         channel: Some("48"),
     }
