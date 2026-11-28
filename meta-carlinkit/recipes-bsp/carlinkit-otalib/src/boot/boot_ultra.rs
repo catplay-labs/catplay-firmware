@@ -44,7 +44,6 @@ impl BootUltra {
                 ImxBootUtil::setup_rgb();
             }
             BootPlatform::Ingenic => {
-                let _ = SystemUtil::write_file("/sys/class/leds/blue/brightness", "1");
                 if let Some(_fork_guard) = SystemUtil::fork_guard() {
                     dmesg!("[boot] Modprobing jz4740_mmc");
                     let _ = ModprobeUtil::modprobe("jz4740_mmc");

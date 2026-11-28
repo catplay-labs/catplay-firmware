@@ -150,6 +150,7 @@
 		};
 
 		blue {
+			default-state = "on";
 			gpios = <&gpc 2 GPIO_ACTIVE_LOW>;
 		};
 	};
