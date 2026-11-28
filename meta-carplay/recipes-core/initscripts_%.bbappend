@@ -12,5 +12,3 @@ do_install:append () {
         done
     fi
 }
-
-RDEPENDS:${PN} += "c2a-overlay-init"

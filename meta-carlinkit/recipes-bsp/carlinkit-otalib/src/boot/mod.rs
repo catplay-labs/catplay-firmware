@@ -6,6 +6,7 @@ pub mod boot_persist;
 pub mod boot_platform;
 pub mod boot_radio;
 mod boot_tail;
+mod overlay_init;
 pub mod boot_ultra;
 pub mod persist_config;
 pub mod recovery_gadget;

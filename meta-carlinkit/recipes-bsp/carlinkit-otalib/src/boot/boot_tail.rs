@@ -8,7 +8,7 @@ static BOOT_TAIL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 impl BootUltra {
     /// Early init in PID1 mode
     pub fn boot_head() {
-        let _ = SystemUtil::exec("/etc/init.d/c2a-overlay-init", &["start"]);
+        super::overlay_init::init();
     }
 
     /// Start behaving like PID1 in a way compatible with Busybox init.

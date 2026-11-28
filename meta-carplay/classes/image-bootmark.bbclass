@@ -10,9 +10,6 @@ python inject_initscript_markers() {
 
     for pattern in dirs:
         for script in glob.glob(pattern):
-            if script.endswith("etc/init.d/c2a-overlay-init"):
-                continue
-        
             if os.path.islink(script):
                 continue
 
