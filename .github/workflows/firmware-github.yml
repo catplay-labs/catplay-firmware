@@ -224,14 +224,14 @@ jobs:
 
   build:
     name: Build ${{ matrix.machine }}
-    needs: [source, image]
+    needs: [run-elsewhere, image]
     runs-on: ${{ vars.FIRMWARE_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 350   # GitHub-hosted jobs are capped at 360
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(needs.source.outputs.max-parallel-builds) }}
+      max-parallel: ${{ fromJSON(needs.run-elsewhere.outputs.max-parallel-builds) }}
       matrix:
-        machine: ${{ fromJSON(needs.source.outputs.machines) }}
+        machine: ${{ fromJSON(needs.run-elsewhere.outputs.machines) }}
     env:
       NO_COLOR: '1'
       MACHINE: ${{ matrix.machine }}
@@ -363,7 +363,7 @@ jobs:
 
   pack:
     name: Pack and publish firmware release
-    needs: [source, build]
+    needs: [run-elsewhere, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # GITHUB_TOKEN pushes the tag and creates the release
@@ -381,7 +381,7 @@ jobs:
       - name: Join recovery and regular variants
         shell: bash
         env:
-          MACHINES_JSON: ${{ needs.source.outputs.machines }}
+          MACHINES_JSON: ${{ needs.run-elsewhere.outputs.machines }}
         run: |
           mkdir -p artifacts
           # Recovery contributes tools and images, then the regular machine
@@ -444,7 +444,7 @@ jobs:
 
   cleanup:
     name: Remove intermediate workflow artifacts
-    needs: [source, image, build, pack]
+    needs: [run-elsewhere, image, build, pack]
     if: ${{ always() && github.repository != 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     permissions:
