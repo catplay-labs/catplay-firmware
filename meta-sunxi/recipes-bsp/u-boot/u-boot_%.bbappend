@@ -57,6 +57,15 @@ do_configure:ak3918av130-aic8800d80() {
         if [ -n "$overlay" ]; then
             "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" "$output/.config" "$overlay"
         fi
+        # Derive all NOR/staging limits from the same layout used by Linux
+        # mtdparts and the c2aflash image composer.
+        printf '%s\n' \
+            'CONFIG_SYS_SPI_KERNEL_OFFS=${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))}' \
+            'CONFIG_SYS_SPI_U_BOOT_OFFS=${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))}' \
+            'CONFIG_SPL_MAX_SIZE=${@hex(int(d.getVar("C2A_MTD_BOOT0_SIZE_BYTES")) - 0x200)}' \
+            > "${B}/anyka-layout.config"
+        "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" \
+            "$output/.config" "${B}/anyka-layout.config"
         oe_runmake -C "${S}" O="$output" olddefconfig
     done
 }
@@ -66,7 +75,7 @@ do_compile:ak3918av130-aic8800d80() {
     oe_runmake -C "${S}" O="${B}" u-boot.bin u-boot-initial-env
     for variant in nor staging wipe-test; do
         oe_runmake -C "${S}" O="${B}/$variant" spl/u-boot-spl.bin
-        test "$(stat -c %s "${B}/$variant/spl/u-boot-spl.bin")" -le 261632
+        test "$(stat -c %s "${B}/$variant/spl/u-boot-spl.bin")" -le ${@int(d.getVar("C2A_MTD_BOOT0_SIZE_BYTES")) - 0x200}
     done
     for unit in anyka-recovery-tpl anyka-ddr anyka-hw; do
         ${CC} -marm -march=armv5te -Os -ffreestanding -fno-builtin \
@@ -88,7 +97,7 @@ do_compile:ak3918av130-aic8800d80() {
     test "$(stat -c %s "${B}/anyka-recovery-tpl.bin")" -eq 1024
     ${AS} -I "${B}/nor" -o "${B}/anyka-nor-image.o" "${S}/board/anyka/ak3918av130/anyka-nor-image.S"
     ${OBJCOPY} -O binary -j .rodata "${B}/anyka-nor-image.o" "${B}/u-boot-nor.bin"
-    test "$(stat -c %s "${B}/u-boot-nor.bin")" -le 262144
+    test "$(stat -c %s "${B}/u-boot-nor.bin")" -le ${C2A_MTD_BOOT0_SIZE_BYTES}
 }
 
 do_deploy:append:ak3918av130-aic8800d80() {

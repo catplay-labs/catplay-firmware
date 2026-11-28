@@ -55,6 +55,7 @@
 	};
 
 	aliases {
+		spi0 = &sfc;
 		serial0 = &uart0;
 		serial1 = &uart1;
 		serial2 = &uart2;
@@ -65,7 +66,6 @@
 
 	chosen {
 		stdout-path = &uart0;
-		rootdisk = <&fit_partition>;
 		bootargs = C2A_APPEND;
 	};
 };
@@ -180,35 +180,7 @@
 	flash@0 {
 		compatible = "jedec,spi-nor";
 		reg = <0>;
-		label = "spi-nor";
 		spi-max-frequency = <100000000>;
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				label = "boot0";
-				reg = <0x00000000 0x00040000>;
-			};
-
-			fit_partition: partition@40000 {
-				label = "kernel";
-				reg = <0x00040000 0x00ec0000>;
-			};
-
-			/* A zero-sized MTD means "to end"; put the retired slot
-			 * at flash end so it cannot overlap persist. */
-			partition@1000000 {
-				label = "rootfs";
-				reg = <0x01000000 0x00000000>;
-			};
-
-			partition@f00000 {
-				label = "persist";
-				reg = <0x00f00000 0x00100000>;
-			};
-		};
 	};
 };
 
