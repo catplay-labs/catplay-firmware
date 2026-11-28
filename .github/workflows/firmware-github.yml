@@ -20,6 +20,10 @@ on:
       machine-v821b-rtl8733bs:
         description: Build v821b-rtl8733bs and recovery
         type: boolean
+        default: false
+      machine-v821b-aic8800d80:
+        description: Build v821b-aic8800d80 and recovery
+        type: boolean
         default: true
       machine-v851s3-aic8800d80:
         description: Build v851s3-aic8800d80 and recovery
@@ -56,7 +60,7 @@ env:
   CATPLAY_REPOSITORY: ${{ vars.CATPLAY_REPOSITORY || 'catplay-labs/catplay' }}
 
 jobs:
-  source:
+  run-elsewhere:
     name: Prepare sources and release metadata
 #    if: ${{ github.repository != 'catplay-labs/catplay-firmware' }}
     if: github.repository != 'catplay-labs/catplay-firmware'
@@ -89,6 +93,7 @@ jobs:
           MACHINE_SELECTION: >-
             {
               "x1600-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-x1600-aic8800d80 }},
+              "v821b-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-aic8800d80 }},
               "v821b-rtl8733bs": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-rtl8733bs }},
               "v851s3-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v851s3-aic8800d80 }},
               "v553-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v553-aic8800d80 }}
