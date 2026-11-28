@@ -37,7 +37,6 @@ C2A_BUNDLE_ARTIFACTS ?= "\
     ${C2A_WIC_IMAGE_PATH},${MACHINE}.wic,${@'1' if d.getVar('C2A_SUPPORTS_WIC') == '1' else '0'} \
     ${C2A_WIC_KERNEL_PATH},${MACHINE}.fitImage,${C2A_USE_FITIMAGE} \
     ${C2A_WIC_KERNEL_UZIMAGE_PATH},${MACHINE}.${KERNEL_IMAGETYPE},${@'1' if d.getVar('KERNEL_IMAGETYPE') in ('uzImage', 'uzImage.bin') else '0'} \
-    ${C2A_WIC_KERNEL_UZIMAGE_PATH},${MACHINE}.${KERNEL_IMAGETYPE}.bin,${@'1' if d.getVar('KERNEL_IMAGETYPE') in ('Image', 'c2rvImage') else '0'} \
-    ${C2A_WIC_KERNEL_IMAGE_PATH},${MACHINE}.Image.bin,${@'1' if d.getVar('KERNEL_IMAGETYPE') in ('c2rvImage') else '0'} \
+    ${C2A_WIC_KERNEL_UZIMAGE_PATH},${MACHINE}.${KERNEL_IMAGETYPE}.bin,${@'1' if d.getVar('KERNEL_IMAGETYPE') == 'Image' else '0'} \
     ${C2A_WIC_INITRAMFS_PATH},${MACHINE}.initrd.bin,1 \
 "
