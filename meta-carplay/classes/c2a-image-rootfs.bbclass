@@ -15,7 +15,7 @@ python () {
         d.getVar("C2A_ROOTFS_FSTYPE"),
         
         "wic" if d.getVar("C2A_SUPPORTS_WIC") == "1" else None,
-        "c2aflash" if d.getVar("C2A_FLASH_PARTITIONS") != None else None,
+        "c2aflash" if (d.getVar("C2A_FLASH_PARTITIONS") or "").strip() else None,
         "c2aota" if (d.getVar("C2A_OTA_PARTITIONS") or "").strip() else None
     ])
     d.setVar("IMAGE_FSTYPES", " ".join(types))
