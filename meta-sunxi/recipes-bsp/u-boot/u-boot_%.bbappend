@@ -378,6 +378,17 @@ do_configure:v821() {
             "${S}/scripts/kconfig/merge_config.sh" -m -O "${B}/v821-$variant" \
                 "${B}/v821-$variant/.config" "${UNPACKDIR}/v821/$overlay"
         fi
+        printf '%s\n' \
+            'CONFIG_SYS_SPI_U_BOOT_OFFS=${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))}' \
+            > "${B}/v821-layout.config"
+        if [ "$variant" = staging-proper ]; then
+            # Only kernel/DT/OpenSBI are loaded; the external rootfs stays in NOR.
+            printf '%s\n' \
+                'CONFIG_BOOTCOMMAND="sf probe; sf read 0x81000000 ${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))} 0x400000; bootm 0x81000000"' \
+                >> "${B}/v821-layout.config"
+        fi
+        "${S}/scripts/kconfig/merge_config.sh" -m -O "${B}/v821-$variant" \
+            "${B}/v821-$variant/.config" "${B}/v821-layout.config"
         oe_runmake -C "${S}" O="${B}/v821-$variant" olddefconfig
         # Proper must discover L2 again after relocation, even without EFI.
         for option in ANDES_L2_CACHE CACHE DM_EVENT EVENT SPL_DM SPL_OF_CONTROL SPL_CACHE; do
@@ -434,7 +445,7 @@ for variant, base, limit in [('fel', 0x02008000, 0x8000), ('main', 0x02000000, 0
         assert config['CONFIG_SPL_FIT'] == 'y'
         assert config['CONFIG_SPL_LOAD_FIT'] == 'y'
         assert config['CONFIG_SPL_OPENSBI'] == 'y'
-        assert number('SYS_SPI_U_BOOT_OFFS') == 0x40000
+        assert number('SYS_SPI_U_BOOT_OFFS') == ${C2A_MTD_KERNEL_OFFSET}
         assert config['CONFIG_SPL_LOAD_FIT_OPENSBI_OS_BOOT'] == 'y'
         offsets = (build / 'include/generated/generic-asm-offsets.h').read_text()
         gd_size = int(re.search(r'#define\s+GD_SIZE\s+(\d+)', offsets)[1])

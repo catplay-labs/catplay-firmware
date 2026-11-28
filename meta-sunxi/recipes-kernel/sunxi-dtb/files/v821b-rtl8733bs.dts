@@ -42,6 +42,7 @@
 	};
 
 	aliases {
+		spi0 = &spif0;
 		spi1 = &spi1;
 	};
 
@@ -83,39 +84,6 @@
 		spi-rx-bus-width = <4>;
 		spi-tx-bus-width = <4>;
 
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			boot0@0 {
-				label = "boot0";
-				reg = <0x00000000 0x00040000>;
-
-				/* 256KB */
-			};
-
-			kernel@40000 {
-				label = "kernel";
-				reg = <0x00040000 0x00400000>;
-
-				/* 4MB */
-			};
-
-			initrd@440000 {
-				label = "initrd";
-				reg = <0x00440000 0x00b00000>;
-
-				/* 11MB */
-			};
-
-			persist@f40000 {
-				label = "persist";
-				reg = <0x00f40000 0x000c0000>;
-
-				/* 768KB */
-			};
-		};
 	};
 };
 
