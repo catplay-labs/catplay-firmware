@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "v821b-rtl8733bs.dts"
+
+/ {
+	model = "Wooboobox V821B AIC8800D80 dongle";
+};
+
+&uart1 {
+	bluetooth {
+		compatible = "aic,aic-bt";
+		max-speed = <1500000>;
+		uart-has-rtscts;
+	};
+};
+
+&mmc1 {
+	/* The BT mode strap GPIO is unknown on this variant. */
+	c2a,btmode = <5>;
+	c2a,uart_baud = <1500000>;
+	c2a,uart_flowctrl = <1>;
+};

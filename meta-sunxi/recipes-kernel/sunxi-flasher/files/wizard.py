@@ -29,7 +29,7 @@ PRESETS = {
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     bundle_dir = Path(__file__).resolve().parent.parent
     default_machine = next(
-        (machine for machine in ("v821b-rtl8733bs", "v553-aic8800d80", "v851s3-aic8800d80", "ak3918av130-aic8800d80")
+        (machine for machine in ("v821b-rtl8733bs", "v821b-aic8800d80", "v553-aic8800d80", "v851s3-aic8800d80", "ak3918av130-aic8800d80")
          if any((bundle_dir / (machine + suffix)).is_file()
                 for suffix in ("-recov.fitImage", "-u-boot-fel.egon.bin", "-u-boot-proper.bin"))),
         "v851s3-aic8800d80",
