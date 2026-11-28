@@ -54,6 +54,7 @@ concurrency:
 jobs:
   source:
     name: Prepare sources and release metadata
+    if: github.repository == 'catplay-labs/catplay-firmware'
     runs-on: ubuntu-24.04
     environment: Release
     env:
