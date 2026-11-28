@@ -43,21 +43,7 @@ impl BootUltra {
                 ImxBootUtil::setup_charger();
                 ImxBootUtil::setup_rgb();
             }
-            BootPlatform::Ingenic => {
-                if let Some(_fork_guard) = SystemUtil::fork_guard() {
-                    dmesg!("[boot] Modprobing jz4740_mmc");
-                    let _ = ModprobeUtil::modprobe("jz4740_mmc");
-                    dmesg!("[boot] Finished modprobing jz4740_mmc");
-                }
-            }
-            BootPlatform::V821 | BootPlatform::V851 => {
-                if let Some(_fork_guard) = SystemUtil::fork_guard() {
-                    dmesg!("[boot] Modprobing sunxi-mmc");
-                    let _ = ModprobeUtil::modprobe("sunxi-mmc");
-                    dmesg!("[boot] Finished modprobing sunxi-mmc");
-                }
-            }
-            BootPlatform::Anyka => {
+            _ => {
                 if let Some(module) = params.mmc_async_probe.as_deref() {
                     if let Some(_fork_guard) = SystemUtil::fork_guard() {
                         dmesg!("[boot] Modprobing {}", module);

@@ -12,6 +12,7 @@
 
 	boot-params {
 		compatible = "catplay,boot-params";
+		mmc-async-probe = "jz4740_mmc";
 		main-udc = "13500000.usb";
 		main-role-switch = "13500000.usb";
 		mfi-bus = <0>;

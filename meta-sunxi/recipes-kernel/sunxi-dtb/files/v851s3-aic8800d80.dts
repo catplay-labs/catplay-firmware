@@ -10,6 +10,7 @@
 
 	boot-params {
 		compatible = "catplay,boot-params";
+		mmc-async-probe = "sunxi-mmc";
 		main-udc = "musb-hdrc.2.auto";
 		main-role-switch = "4100000.usb";
 		mfi-bus = <3>;
