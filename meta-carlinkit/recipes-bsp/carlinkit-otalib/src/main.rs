@@ -2,15 +2,11 @@
 #![no_main]
 use carlinkit_otalib::{
     Flash, Hwid, Radio, SystemUtil,
-    boot::{
-        BootParams, BootUltra,
-        boot_platform::{Boot, BootPlatform},
-        recovery_gadget::RecoveryGadget,
-    },
+    boot::{BootParams, BootUltra, recovery_gadget::RecoveryGadget},
     dmesg,
     mini::{
         ota::OtaExtractor,
-        ota_nand_flasher::{Boot0Platform, FlashOptions, flash_mapped_file},
+        ota_nand_flasher::{FlashOptions, flash_mapped_file},
         ota_packer::OtaPacker,
     },
     nostd::{SmallFd, argv_to_heapless, sanitize_filename},
@@ -35,7 +31,7 @@ backup <outfile> - backup flash content
 sign <image.bin> <hwid> - sign 16MB bin file using provided HWID
 flash <image.bin> - flash 16MB bin file and autosign using local HWID
 flash_nosign <image.bin> - flash 16MB bin file directly to flash
-ota <file.c2aota> [--staging] [--keep-persist] - flash OTA NAND sections
+ota <file.c2aota> [--staging] [--keep-persist] - flash OTA NAND/SPI-NOR sections
 var hwid/layout/radio - dump HWID, flash layout type or radio ID for bash scripting. exits with non-zero code if unreadable
 
 Carlinkit Mini Ultra commands:
@@ -203,7 +199,6 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 return 1;
             }
             let mut options = FlashOptions {
-                boot0: Boot0Platform::detect(),
                 erase_tail: true,
                 ..FlashOptions::default()
             };

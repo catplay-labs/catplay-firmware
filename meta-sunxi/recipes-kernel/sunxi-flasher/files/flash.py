@@ -30,6 +30,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     firmware.add_argument("--fw", default="fw.bin", help="Local c2aflash firmware to upload")
     firmware.add_argument("--ota", nargs="?", const="../v851s3-aic8800d80.c2aota", metavar="FILE",
                           help="Flash OTA instead (default: ../v851s3-aic8800d80.c2aota)")
+    p.add_argument("--keep-persist", action="store_true", help="Preserve persist when flashing OTA")
+    p.add_argument("--staging", action="store_true", help="OTA: preserve the first-stage bootloader")
     p.add_argument("--online-timeout", type=_positive_int, default=60,
                    help="Timeout in seconds waiting for SSH before flashing (default: 60)")
     p.add_argument(
@@ -38,7 +40,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("."),
         help="Directory where backup_<timestamp>.bin will be saved",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.ota is None and (args.keep_persist or args.staging):
+        p.error("--keep-persist and --staging require --ota")
+    return args
 
 
 def wait_for_online(host: str, timeout: int) -> int:
@@ -83,10 +88,16 @@ def main(argv: list[str] | None = None) -> int:
         ]
     command = "ota" if args.ota is not None else "flash"
     firmware_path = os.path.relpath(args.ota if args.ota is not None else args.fw)
+    flash_command = f"carlinkit_otalib {command} /tmp/fw.bin"
+    if args.keep_persist:
+        flash_command += " --keep-persist"
+    if args.staging:
+        flash_command += " --staging"
+    if not args.keep_persist:
+        flash_command = "umount /persist 2>/dev/null || true; " + flash_command
     post_steps: list[list[str]] = [
         ["--host", args.host, "/tmp/fw.bin", firmware_path],
-        ["--host", args.host, "--exec-cmd", "mount -o remount,ro /persist || exit 0"],
-        ["--host", args.host, "--exec-cmd", f"carlinkit_otalib {command} /tmp/fw.bin && (sleep 2 && reboot &)"],
+        ["--host", args.host, "--exec-cmd", flash_command + " && (sleep 2 && reboot &)"],
     ]
 
     for step in pre_steps:

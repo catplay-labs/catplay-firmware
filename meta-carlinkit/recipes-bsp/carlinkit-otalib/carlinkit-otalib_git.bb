@@ -21,6 +21,7 @@ SRC_URI += "\
     file://src/mini/ota_packer.rs \
     file://src/mini/ota.rs \
     file://src/mini/ota_nand_flasher.rs \
+    file://src/mini/ota_mtd_guard.rs \
     \
     file://src/nostd/alloc.rs \
     file://src/nostd/args.rs \

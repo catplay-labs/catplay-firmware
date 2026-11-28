@@ -25,18 +25,19 @@ PRESETS = {
     "wooboobox": "192.168.1.101",
     "carlinkit": "192.168.50.100",
 }
-BUNDLE_PREFIX = "../x1600-aic8800d80"
+MACHINE = "x1600-aic8800d80"
 
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    bundle_dir = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=PRESETS, help="Stock device IP preset")
-    parser.add_argument(
-        "--fw",
-        default="../x1600-aic8800d80.c2aflash",
-        help="Firmware image (default: ../x1600-aic8800d80.c2aflash)",
-    )
+    firmware = parser.add_mutually_exclusive_group()
+    firmware.add_argument("--fw", help="Legacy c2aflash image (default: <machine>.c2aflash in bundle)")
+    firmware.add_argument("--ota", nargs="?", const="", metavar="FILE",
+                          help="OTA image (default: <machine>.c2aota in bundle; preferred automatically)")
+    parser.add_argument("--keep-persist", action="store_true", help="Preserve persist when flashing OTA")
     parser.add_argument("--already-fel", action="store_true", help="Skip entering USB boot mode")
     parser.add_argument(
         "--already-recov", action="store_true", help="Skip entering USB boot mode and booting recovery"
@@ -46,16 +47,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--staging", action="store_true", help="Boot TPL reading SPL and kernel from NOR, without flashing")
     stage.add_argument("--staging-proper", action="store_true", help="Boot USB proper reading the kernel from NOR, without flashing")
-    parser.add_argument("--tpl", default=BUNDLE_PREFIX + "-u-boot-tpl.bin")
-    parser.add_argument("--fit", default=BUNDLE_PREFIX + "-recov.fitImage")
-    parser.add_argument("--uboot", default=BUNDLE_PREFIX + "-u-boot-proper.bin")
-    parser.add_argument("--staging-tpl", default=BUNDLE_PREFIX + "-u-boot-flash-tpl.bin")
-    parser.add_argument("--staging-uboot", default=BUNDLE_PREFIX + "-u-boot-staging-proper.bin")
+    parser.add_argument("--tpl", default=str(bundle_dir / (MACHINE + "-u-boot-tpl.bin")))
+    parser.add_argument("--fit", default=str(bundle_dir / (MACHINE + "-recov.fitImage")))
+    parser.add_argument("--uboot", default=str(bundle_dir / (MACHINE + "-u-boot-proper.bin")))
+    parser.add_argument("--staging-tpl", default=str(bundle_dir / (MACHINE + "-u-boot-flash-tpl.bin")))
+    parser.add_argument("--staging-uboot", default=str(bundle_dir / (MACHINE + "-u-boot-staging-proper.bin")))
     args = parser.parse_args(argv)
     if args.already_recov and (args.staging or args.staging_proper):
         parser.error("--already-recov cannot be combined with --staging or --staging-proper")
     if not (args.preset or args.refresh or args.already_fel or args.already_recov):
         parser.error("--preset is required unless --refresh, --already-fel or --already-recov is used")
+    requested_format = "fw" if args.fw is not None else "ota" if args.ota is not None else None
+    for field, suffix in (("fw", ".c2aflash"), ("ota", ".c2aota")):
+        if getattr(args, field) in (None, ""):
+            path = bundle_dir / (MACHINE + suffix)
+            setattr(args, field, str(path) if path.is_file() else None)
+    args.flash_format = requested_format or ("ota" if args.ota else "fw" if args.fw else None)
+    will_flash = not (args.no_flash or args.staging or args.staging_proper)
+    if will_flash and (args.flash_format is None or not getattr(args, args.flash_format)):
+        parser.error("No firmware image found; supply --fw FILE, --ota FILE or use --no-flash")
+    if args.keep_persist and will_flash and args.flash_format != "ota":
+        parser.error("--keep-persist requires OTA firmware")
     return args
 
 
@@ -112,7 +124,11 @@ def main(argv: list[str] | None = None) -> int:
                 return rc
 
         if not args.no_flash and not (args.staging or args.staging_proper):
-            return run_step("flash.py", ["--host", "192.168.51.2", "--fw", args.fw])
+            flash_args = ["--host", "192.168.51.2", "--" + args.flash_format,
+                          getattr(args, args.flash_format)]
+            if args.keep_persist:
+                flash_args.append("--keep-persist")
+            return run_step("flash.py", flash_args)
         return 0
     except KeyboardInterrupt:
         print("cancelled", file=sys.stderr)

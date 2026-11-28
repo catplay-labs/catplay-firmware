@@ -1,11 +1,11 @@
-//! NAND OTA flashing PoC used by the `ota` CLI command.
+//! NAND and SPI-NOR OTA flashing used by the `ota` CLI command.
 //! The caller must be running from a recovery environment, not from a filesystem
 //! on a partition it is about to erase.
 
 extern crate alloc;
 
 use alloc::{vec, vec::Vec};
-use core::{ffi::c_void, mem::size_of};
+use core::mem::size_of;
 
 use crate::{
     mini::ota::{HEADER_SIZE, OtaExtractor, OtaImageSection, OtaParseOptions},
@@ -13,17 +13,18 @@ use crate::{
     println,
 };
 
+#[path = "ota_mtd_guard.rs"]
+mod mtd_guard;
+
+const MTD_NORFLASH: u8 = 3;
 const MTD_NANDFLASH: u8 = 4;
 const MTD_MLCNANDFLASH: u8 = 8;
 const PROC_MTD_MAX: usize = 8192;
 
-// Linux include/uapi/mtd/mtd-abi.h; _IOC layout used by supported Linux targets.
-const fn ioc(dir: u32, nr: u32, size: u32) -> libc::Ioctl {
-    ((dir << 30) | (size << 16) | (b'M' as u32) << 8 | nr) as libc::Ioctl
-}
-const MEMGETINFO: libc::Ioctl = ioc(2, 1, size_of::<MtdInfo>() as u32);
-const MEMERASE: libc::Ioctl = ioc(1, 2, size_of::<EraseInfo>() as u32);
-const MEMGETBADBLOCK: libc::Ioctl = ioc(1, 11, size_of::<i64>() as u32);
+// Linux include/uapi/mtd/mtd-abi.h. libc supplies target-specific _IOC encoding.
+const MEMGETINFO: libc::Ioctl = libc::_IOR::<MtdInfo>(b'M' as u32, 1);
+const MEMERASE: libc::Ioctl = libc::_IOW::<EraseInfo>(b'M' as u32, 2);
+const MEMGETBADBLOCK: libc::Ioctl = libc::_IOW::<i64>(b'M' as u32, 11);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -112,6 +113,7 @@ pub enum FlashError {
     NoBoot0Slot,
     Io,
     Verify,
+    Busy,
 }
 
 struct MtdEntry<'a> {
@@ -190,18 +192,16 @@ pub fn flash_ota(package: &[u8], options: FlashOptions) -> Result<(), FlashError
             slots: Vec::new(),
         };
         println!("OTA: opened {} on mtd{}", image.ty, entry.number);
-        if image.ty == "boot0" {
-            prepare_boot0(&mut target, options.boot0.ok_or(FlashError::Geometry)?)?;
-        } else {
-            prepare_linear(&mut target, options.erase_tail)?;
-        }
+        prepare_target(&mut target, options)?;
         println!("OTA: preflight passed for {}", image.ty);
         targets.push(target);
     }
 
+    // Activate a NOR boot image after all other sections have been verified.
+    targets.sort_by_key(|target| target.image.ty == "boot0" && !target.mtd.is_nand());
     for target in &targets {
         println!("OTA: writing {}", target.image.ty);
-        if target.image.ty == "boot0" {
+        if target.image.ty == "boot0" && target.mtd.is_nand() {
             write_boot0(target)?;
         } else {
             write_linear(target)?;
@@ -225,8 +225,6 @@ impl MtdDevice {
         let path = Self::path(entry.number)?;
         println!("OTA: opening MTD {path}");
         let fd = SmallFd::open(&path).map_err(|_| FlashError::Io)?;
-        println!("OTA: reading DT reg for mtd{}", entry.number);
-        let dt_offset = Self::read_dt_reg(entry.number, entry.size)?;
         let mut info = MtdInfo::default();
         println!("OTA: MEMGETINFO for mtd{}", entry.number);
         if unsafe { libc::ioctl(fd.raw_fd(), MEMGETINFO, &mut info) } < 0 {
@@ -235,7 +233,7 @@ impl MtdDevice {
             });
             return Err(FlashError::Io);
         }
-        if !matches!(info.kind, MTD_NANDFLASH | MTD_MLCNANDFLASH)
+        if !matches!(info.kind, MTD_NORFLASH | MTD_NANDFLASH | MTD_MLCNANDFLASH)
             || info.size != entry.size
             || info.erasesize != entry.erasesize
             || info.erasesize == 0
@@ -245,6 +243,17 @@ impl MtdDevice {
         {
             return Err(FlashError::Geometry);
         }
+        mtd_guard::check(entry.number, entry.name).map_err(|error| match error {
+            mtd_guard::GuardError::Busy => FlashError::Busy,
+            mtd_guard::GuardError::Io => FlashError::Io,
+        })?;
+        // Only the NAND ROM-slot layout uses a physical DT offset. NOR uses
+        // partition-relative linear writes, including mtdparts-created partitions.
+        let dt_offset = if matches!(info.kind, MTD_NANDFLASH | MTD_MLCNANDFLASH) {
+            Self::read_dt_reg(entry.number, entry.size)?
+        } else {
+            0
+        };
         Ok(Self {
             fd,
             info,
@@ -252,7 +261,24 @@ impl MtdDevice {
         })
     }
 
+    fn is_nand(&self) -> bool {
+        matches!(self.info.kind, MTD_NANDFLASH | MTD_MLCNANDFLASH)
+    }
+
+    fn io_size(&self) -> usize {
+        let page = self.info.writesize as usize;
+        if self.info.kind == MTD_NORFLASH {
+            let limit = core::cmp::min(self.info.erasesize as usize, 64 * 1024);
+            (limit / page).max(1) * page
+        } else {
+            page
+        }
+    }
+
     fn is_bad(&self, offset: u32) -> Result<bool, FlashError> {
+        if self.info.kind == MTD_NORFLASH {
+            return Ok(false);
+        }
         let mut off = i64::from(offset);
         let ret = unsafe { libc::ioctl(self.fd.raw_fd(), MEMGETBADBLOCK, &mut off) };
         if ret < 0 {
@@ -281,53 +307,24 @@ impl MtdDevice {
 
     fn block_matches(&self, start: u32, expected: &[u8]) -> bool {
         let mut actual = vec![0u8; expected.len()];
-        let read = unsafe {
-            libc::pread(
-                self.fd.raw_fd(),
-                actual.as_mut_ptr().cast::<c_void>(),
-                actual.len(),
-                i64::from(start),
-            )
-        };
-        read == expected.len() as isize && actual == expected
+        self.fd.read_exact_at(u64::from(start), &mut actual).is_ok() && actual == expected
     }
 
     fn write_and_verify(&self, start: u32, data: &[u8]) -> Result<(), FlashError> {
-        let page_size = self.info.writesize as usize;
-        let mut page = vec![0xffu8; page_size];
-        let mut verify = vec![0u8; page_size];
-        for (index, chunk) in data.chunks(page_size).enumerate() {
+        let io_size = self.io_size();
+        let mut page = vec![0xffu8; io_size];
+        let mut verify = vec![0u8; io_size];
+        for (index, chunk) in data.chunks(io_size).enumerate() {
             page.fill(0xff);
             page[..chunk.len()].copy_from_slice(chunk);
-            let off = i64::from(start) + (index * page_size) as i64;
-            let n = unsafe {
-                libc::pwrite(
-                    self.fd.raw_fd(),
-                    page.as_ptr().cast::<c_void>(),
-                    page_size,
-                    off,
-                )
-            };
-            if n != page_size as isize {
-                println!(
-                    "OTA: pwrite offset {off:#x} returned {n}, errno {}",
-                    unsafe { *libc::__errno_location() }
-                );
-                return Err(FlashError::Io);
-            }
-            let n = unsafe {
-                libc::pread(
-                    self.fd.raw_fd(),
-                    verify.as_mut_ptr().cast::<c_void>(),
-                    page_size,
-                    off,
-                )
-            };
-            if n != page_size as isize || verify != page {
-                println!(
-                    "OTA: readback offset {off:#x} returned {n}, errno {}",
-                    unsafe { *libc::__errno_location() }
-                );
+            let offset = u64::from(start) + (index * io_size) as u64;
+            self.fd
+                .write_all_at(offset, &page)
+                .map_err(|_| FlashError::Io)?;
+            self.fd
+                .read_exact_at(offset, &mut verify)
+                .map_err(|_| FlashError::Verify)?;
+            if verify != page {
                 return Err(FlashError::Verify);
             }
         }
@@ -389,6 +386,21 @@ impl MtdDevice {
             return Err(FlashError::BadMtdTable);
         }
         Ok(u32::from_be_bytes(reg[0..4].try_into().unwrap()))
+    }
+}
+
+fn prepare_target(target: &mut Target<'_>, options: FlashOptions) -> Result<(), FlashError> {
+    if target.image.ty == "boot0" && target.mtd.is_nand() {
+        prepare_boot0(
+            target,
+            options
+                .boot0
+                .or_else(Boot0Platform::detect)
+                .ok_or(FlashError::Geometry)?,
+        )
+    } else {
+        // NOR boot0 is a complete physical image, with erased padding after it.
+        prepare_linear(target, options.erase_tail || target.image.ty == "boot0")
     }
 }
 
@@ -644,5 +656,66 @@ mod tests {
             ]
         );
         assert_eq!(offsets[0] / 0x40000, offsets[1] / 0x40000);
+    }
+    #[test]
+    fn nor_boot0_is_linear_without_platform_slots_or_badblock_queries() {
+        let path = std::env::temp_dir().join(alloc::format!("c2a-nor-plan-{}", std::process::id()));
+        std::fs::write(&path, [0xff; 256]).unwrap();
+        let image = [1, 2, 3];
+        let mut target = Target {
+            image: OtaImageSection {
+                ty: "boot0",
+                name: "boot0",
+                size: 3,
+                md5: "",
+                crc: 0,
+                offset: 0,
+                data: &image,
+                crc_fail: false,
+                md5_fail: false,
+            },
+            mtd: MtdDevice {
+                fd: SmallFd::open(path.to_str().unwrap()).unwrap(),
+                info: MtdInfo {
+                    kind: MTD_NORFLASH,
+                    size: 256,
+                    erasesize: 128,
+                    writesize: 1,
+                    ..Default::default()
+                },
+                dt_offset: 0,
+            },
+            blocks: Vec::new(),
+            slots: Vec::new(),
+        };
+        // Even a matching NAND platform cannot select ROM replicas on NOR.
+        prepare_target(
+            &mut target,
+            FlashOptions {
+                boot0: Some(Boot0Platform::V851s),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target.blocks, [0, 128]);
+        assert!(target.slots.is_empty());
+        assert_eq!(target.mtd.io_size(), 128);
+        target.mtd.write_and_verify(0, &image).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[..3], &image);
+        target.image.data = &[0; 257];
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions::default()),
+            Err(FlashError::ImageTooLarge)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ioctl_abi_uses_typed_target_libc_definitions() {
+        assert_eq!(size_of::<MtdInfo>(), 32);
+        assert_eq!(size_of::<EraseInfo>(), 8);
+        assert_eq!(MEMGETINFO, libc::_IOR::<MtdInfo>(b'M' as u32, 1));
+        assert_eq!(MEMERASE, libc::_IOW::<EraseInfo>(b'M' as u32, 2));
+        assert_eq!(MEMGETBADBLOCK, libc::_IOW::<i64>(b'M' as u32, 11));
     }
 }

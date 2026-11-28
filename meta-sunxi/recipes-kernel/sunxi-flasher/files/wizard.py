@@ -44,6 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     firmware.add_argument("--fw", help="Local c2aflash firmware (default: <machine>.c2aflash in bundle, if present)")
     firmware.add_argument("--ota", nargs="?", const="", metavar="FILE",
                    help="Flash OTA instead of --fw (default: <machine>.c2aota in bundle, if present)")
+    p.add_argument("--keep-persist", action="store_true", help="Preserve persist when flashing OTA")
     p.add_argument("--already-fel", action="store_true", help="Skip entering FEL")
     p.add_argument("--already-recov", action="store_true", help="Skip entering FEL and booting recovery")
     p.add_argument("--refresh", action="store_true", help="Enter FEL via USB vendor request")
@@ -104,6 +105,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(f"No default {requested_format} image found; supply --{requested_format} FILE")
     if args.platform == "anyka" and not args.no_flash and args.flash_format is None:
         p.error("No Anyka firmware image found; supply --fw FILE, --ota FILE or use --no-flash")
+    if args.keep_persist and not args.no_flash and args.flash_format != "ota":
+        p.error("--keep-persist requires OTA firmware")
     return args
 
 
@@ -186,6 +189,8 @@ def main(argv: list[str] | None = None) -> int:
                 return rc
         if not args.no_flash and args.flash_format:
             firmware = ["--" + args.flash_format, getattr(args, args.flash_format)]
+            if args.keep_persist:
+                firmware.append("--keep-persist")
             rc = run_step("flash.py", ["--host", "192.168.51.2", *firmware])
             return rc
         return 0
