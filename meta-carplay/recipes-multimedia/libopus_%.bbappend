@@ -5,6 +5,11 @@
 ## disable the inapplicable intrinsics path for ARMv5.
 EXTRA_OECONF:append:armv5 = " --disable-intrinsics"
 
+# The recipe's anonymous Python adds fixed-point after base.bbclass has
+# calculated PACKAGECONFIG_CONFARGS. Select it before that calculation so
+# soft-float targets actually pass --enable-fixed-point to configure.
+PACKAGECONFIG:append = "${@' fixed-point' if d.getVar('TARGET_FPU') == 'soft' else ''}"
+
 # Keep Opus at -O3 even when the distro selects -Oz.
 BUILD_OPTIMIZATION:forcevariable = "-O3"
 SELECTED_OPTIMIZATION:forcevariable = "-O3"
