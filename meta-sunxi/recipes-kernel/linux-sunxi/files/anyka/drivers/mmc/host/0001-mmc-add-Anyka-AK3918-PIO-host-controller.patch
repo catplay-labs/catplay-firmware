@@ -5,8 +5,8 @@ Upstream-Status: Inappropriate [hardware-specific BSP]
 ---
  drivers/mmc/host/Kconfig      |  11 +
  drivers/mmc/host/Makefile     |   1 +
- drivers/mmc/host/ak3918-mmc.c | 978 ++++++++++++++++++++++++++++++++++
- 3 files changed, 990 insertions(+)
+ drivers/mmc/host/ak3918-mmc.c | 983 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 995 insertions(+)
  create mode 100644 drivers/mmc/host/ak3918-mmc.c
 
 diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
@@ -47,7 +47,7 @@ diff --git a/drivers/mmc/host/ak3918-mmc.c b/drivers/mmc/host/ak3918-mmc.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/mmc/host/ak3918-mmc.c
-@@ -0,0 +1,978 @@
+@@ -0,0 +1,983 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MMC/SDIO host driver for the Anyka AK3918AV130 MCI block.
@@ -428,7 +428,9 @@ new file mode 100644
 +	 * MMC_RSP_CRC; the vendor U-Boot driver explicitly disables CRC for this
 +	 * command.  Treat it like R3 here or the card never leaves idle state.
 +	 */
-+	if ((cmd->flags & MMC_RSP_R3) || cmd->opcode == SD_IO_SEND_OP_COND)
++	/* Commands without a response have no response CRC to check either. */
++	if (!(cmd->flags & MMC_RSP_PRESENT) ||
++	    (cmd->flags & MMC_RSP_R3) || cmd->opcode == SD_IO_SEND_OP_COND)
 +		command |= AKMCI_CMD_NOCRC;
 +	/* AV130 requires the vendor IOABORT encoding for CCCR ABORT (CMD52/6). */
 +	if (cmd->opcode == SD_IO_RW_DIRECT && ((cmd->arg >> 28) & 0x7) == 0 &&
@@ -443,8 +445,10 @@ new file mode 100644
 +	 */
 +	ak3918_capture_status_locked(host, &sdio);
 +	host->command_events = 0;
-+	host->command_mask = AKMCI_RESP_TIMEOUT | AKMCI_RESP_CRCFAIL |
-+		(cmd->flags & MMC_RSP_PRESENT ? AKMCI_RESP_END : AKMCI_CMD_SENT);
++	/* A command without a response completes only when it has been sent. */
++	host->command_mask = cmd->flags & MMC_RSP_PRESENT ?
++		AKMCI_RESP_TIMEOUT | AKMCI_RESP_CRCFAIL | AKMCI_RESP_END :
++		AKMCI_CMD_SENT;
 +	host->command_active = true;
 +	host->irq_mask |= host->command_mask;
 +	writel_relaxed(host->irq_mask, host->base + AKMCI_MASK);
@@ -466,11 +470,12 @@ new file mode 100644
 +		       cmd->opcode, status);
 +		return -ETIMEDOUT;
 +	}
-+	if (status & AKMCI_RESP_TIMEOUT)
++	/* Ignore response status left by the controller for no-response commands. */
++	if ((cmd->flags & MMC_RSP_PRESENT) && (status & AKMCI_RESP_TIMEOUT)) {
 +		pr_err("ak3918-mmc: CMD%u response timeout status=%08x\n",
 +		       cmd->opcode, status);
-+	if (status & AKMCI_RESP_TIMEOUT)
 +		return -ETIMEDOUT;
++	}
 +	if ((status & AKMCI_RESP_CRCFAIL) && (cmd->flags & MMC_RSP_CRC))
 +		pr_err("ak3918-mmc: CMD%u response CRC error status=%08x\n",
 +		       cmd->opcode, status);
