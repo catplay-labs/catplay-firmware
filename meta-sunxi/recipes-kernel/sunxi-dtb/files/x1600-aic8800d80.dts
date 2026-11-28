@@ -84,6 +84,7 @@
 		uart3 = &uart3;
 		mac0 = &mac0;
 		spi0 = &spi0;
+		spi1 = &sfc;
 		spi-slv0 = &spi_slv0;
 		pwm = &pwm;
 		can0 = &can0;
@@ -360,61 +361,6 @@
 		nand-ecc-mode = "hw";
 		nand-on-flash-bbt;
 
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			uboot@0 {
-				label = "uboot";
-				reg = <0x00000000 0x00020000>; /* 128KB */
-			};
-
-			kernel@20000 {
-				label = "kernel";
-				reg = <0x00020000 0x00380000>; /* 3.5MB */
-			};
-
-			rootfs@3a0000 {
-				label = "rootfs";
-				reg = <0x003a0000 0x00b80000>; /* 11.5MB */
-			};
-
-			persist@f20000 {
-				label = "persist";
-				reg = <0x00f20000 0x000E0000>; /* 896KB */
-			};
-
-			/*kernel@100000 {
-				label = "kernel";
-				reg = <0x00100000 0x00400000>;
-			};
-
-			rootfs@500000 {
-				label = "rootfs";
-				reg = <0x00500000 0x01000000>;
-			};
-
-			kernel2@1500000 {
-				label = "kernel2";
-				reg = <0x01500000 0x00400000>;
-			};
-
-			rootfs2@1900000 {
-				label = "rootfs2";
-				reg = <0x01900000 0x01000000>;
-			};
-
-			ota@2900000 {
-				label = "ota";
-				reg = <0x02900000 0x00100000>;
-			};
-
-			persist@2a00000 {
-				label = "persist";
-				reg = <0x02A00000 0x05300000>;
-			};*/
-		};
 	};
 };
 

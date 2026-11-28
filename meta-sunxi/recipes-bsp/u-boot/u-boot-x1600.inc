@@ -32,6 +32,17 @@ do_configure:ingenic-x1600() {
             "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" \
                 "$output/.config" "${UNPACKDIR}/x1600/$overlay"
         fi
+        printf '%s\n' \
+            'CONFIG_SYS_SPI_KERNEL_OFFS=${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))}' \
+            'CONFIG_SYS_SPI_U_BOOT_OFFS=${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))}' \
+            > "${B}/x1600-layout.config"
+        if [ "$variant" = staging-proper ]; then
+            printf '%s\n' \
+                'CONFIG_BOOTCOMMAND="sf probe; sf read 0x80800000 ${@hex(int(d.getVar("C2A_MTD_KERNEL_OFFSET")))} 0x380000; bootm 0x80800000"' \
+                >> "${B}/x1600-layout.config"
+        fi
+        "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" \
+            "$output/.config" "${B}/x1600-layout.config"
         oe_runmake -C "${S}" O="$output" olddefconfig
     done
 }
@@ -56,6 +67,7 @@ do_compile:ingenic-x1600() {
         --tpl "${B}/flash/tpl/u-boot-tpl.bin" \
         --spl "${B}/flash/spl.uImage" \
         --output "${B}/flash/u-boot-flash.bin"
+    test $(stat -c %s "${B}/flash/u-boot-flash.bin") -le ${C2A_MTD_BOOT0_SIZE_BYTES}
 }
 
 do_install:ingenic-x1600() {
