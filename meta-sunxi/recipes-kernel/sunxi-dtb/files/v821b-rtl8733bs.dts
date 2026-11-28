@@ -133,6 +133,7 @@
 	status = "okay";
 	no-mmc;
 	no-sd;
+	no-sdio-reset;
 };
 
 &i2c1 {

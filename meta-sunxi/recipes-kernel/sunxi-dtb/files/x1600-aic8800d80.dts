@@ -320,7 +320,9 @@
 	pinctrl-0 = <&msc1_4bit>;
 
 	bus-width = <4>;
+	no-mmc;
 	no-sd;
+	no-sdio-reset;
 	max-frequency = <50000000>;
 	broken-cd;
 

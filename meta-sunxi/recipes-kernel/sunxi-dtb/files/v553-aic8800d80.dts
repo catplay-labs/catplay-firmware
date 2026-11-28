@@ -223,6 +223,7 @@
 	keep-power-in-suspend;
 	no-mmc;
 	no-sd;
+	no-sdio-reset;
 	vmmc-supply = <&reg_vcc_wifi>;
 	mmc-pwrseq = <&wifi_pwrseq>;
 	c2a,btmode_pin = <238>; /* PH14: vendor wifi_antenna_select */

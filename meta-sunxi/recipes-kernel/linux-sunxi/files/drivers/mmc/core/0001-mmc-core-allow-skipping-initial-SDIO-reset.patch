@@ -1,0 +1,68 @@
+Subject: [PATCH] mmc: core: allow skipping the initial SDIO reset via DT
+
+Some soldered-down SDIO devices do not respond to the preliminary CMD52
+reset after power-on. Boards whose power sequence already guarantees a
+reset can skip these commands and their response timeouts.
+
+Add MMC_CAP2_NO_SDIO_RESET, selected by no-sdio-reset. Limit the quirk to
+card detection; retain the SDIO recovery and reinitialization resets.
+
+Upstream-Status: Pending
+
+diff --git a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -463,6 +463,7 @@
+ #define MMC_CAP2_CRYPTO		0
+ #endif
+ #define MMC_CAP2_ALT_GPT_TEGRA	(1 << 28)	/* Host with eMMC that has GPT entry at a non-standard location */
++#define MMC_CAP2_NO_SDIO_RESET	(1 << 29)	/* Skip SDIO reset before card detection */
+ 
+ 	bool			uhs2_sd_tran;	/* UHS-II flag for SD_TRAN state */
+ 	bool			uhs2_app_cmd;	/* UHS-II flag for APP command */
+diff --git a/drivers/mmc/core/host.c b/drivers/mmc/core/host.c
+--- a/drivers/mmc/core/host.c
++++ b/drivers/mmc/core/host.c
+@@ -391,6 +391,8 @@
+ 		host->caps2 |= MMC_CAP2_HS400_1_2V | MMC_CAP2_HS200_1_2V_SDR;
+ 	if (device_property_read_bool(dev, "mmc-hs400-enhanced-strobe"))
+ 		host->caps2 |= MMC_CAP2_HS400_ES;
++	if (device_property_read_bool(dev, "no-sdio-reset"))
++		host->caps2 |= MMC_CAP2_NO_SDIO_RESET;
+ 	if (device_property_read_bool(dev, "no-sdio"))
+ 		host->caps2 |= MMC_CAP2_NO_SDIO;
+ 	if (device_property_read_bool(dev, "no-sd"))
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -2115,9 +2115,10 @@
+ 	 * sdio_reset sends CMD52 to reset card.  Since we do not know
+ 	 * if the card is being re-initialized, just send it.  CMD52
+ 	 * should be ignored by SD/eMMC cards.
+-	 * Skip it if we already know that we do not support SDIO commands
+-	 */
+-	if (!(host->caps2 & MMC_CAP2_NO_SDIO))
++	 * Skip it if SDIO is disabled or the board guarantees a hardware reset
++	 * through its power sequence before card detection.
++	 */
++	if (!(host->caps2 & (MMC_CAP2_NO_SDIO | MMC_CAP2_NO_SDIO_RESET)))
+ 		sdio_reset(host);
+ 
+ 	mmc_go_idle(host);
+diff --git a/Documentation/devicetree/bindings/mmc/mmc-controller-common.yaml b/Documentation/devicetree/bindings/mmc/mmc-controller-common.yaml
+--- a/Documentation/devicetree/bindings/mmc/mmc-controller-common.yaml
++++ b/Documentation/devicetree/bindings/mmc/mmc-controller-common.yaml
+@@ -240,6 +240,13 @@
+     minimum: 0
+     maximum: 0xffff
+ 
++  no-sdio-reset:
++    $ref: /schemas/types.yaml#/definitions/flag
++    description:
++      Skip the SDIO software reset before card detection. Use only when the
++      board power sequence guarantees that the SDIO device starts in its
++      reset state. This does not disable SDIO resets used for recovery.
++
+   no-sdio:
+     $ref: /schemas/types.yaml#/definitions/flag
+     description:

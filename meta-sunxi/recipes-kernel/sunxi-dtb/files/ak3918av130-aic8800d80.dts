@@ -295,7 +295,9 @@
 	bus-width = <4>;
 	max-frequency = <50000000>;
 	non-removable;
+	no-mmc;
 	no-sd;
+	no-sdio-reset;
 	cap-sd-highspeed;
 	cap-sdio-irq;
 	vmmc-supply = <&reg_vcc_wifi>;
