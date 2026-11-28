@@ -6,8 +6,6 @@ PV:ingenic-x1600 = "${C2A_UBOOT_VERSION}"
 SRC_URI:append:ingenic-x1600 = " ${C2A_UBOOT_COMMON_FILES} file://x1600/cpu/0059-mips-x1600-platform-and-ROM-entry.patch file://x1600/dram/0060-mips-x1600-InnoPHY-DDR-init.patch file://x1600/spi/0061-spi-ingenic-shared-PIO-DMA-SFC.patch file://x1600/spl/0062-mips-x1600-NOR-TPL-and-SPL-Linux-boot.patch file://x1600/board/0063-mips-x1600-AX1800-board.patch file://x1600/watchdog/0064-watchdog-ingenic-early-and-DM-driver.patch file://x1600/timer/0065-timer-ingenic-X1600-OST.patch file://x1600/clk/0066-clk-ingenic-X1600-SFC.patch file://x1600/pinctrl/0067-pinctrl-ingenic-X1600-SFC.patch file://x1600/x1600_ax1800_defconfig file://x1600/x1600_ax1800_defconfig_fel file://x1600/x1600_ax1800_defconfig_staging file://x1600/x1600_ax1800_defconfig_staging_proper file://x1600/mk-nor-image.py"
 COMPATIBLE_MACHINE:append:ingenic-x1600 = "|x1600"
 DEPENDS:append:ingenic-x1600 = " openssl-native"
-UBOOT_MACHINE:ingenic-x1600 = "x1600_ax1800_defconfig"
-UBOOT_ARCH:ingenic-x1600 = "mips"
 UBOOT_BINARY:ingenic-x1600 = "u-boot.bin"
 
 python do_patch:append:ingenic-x1600() {

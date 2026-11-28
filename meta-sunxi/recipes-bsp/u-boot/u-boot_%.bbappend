@@ -220,8 +220,6 @@ v851_apply_soc_overlay() {
     fi
 }
 
-UBOOT_MACHINE:v851s = "v851s_defconfig"
-UBOOT_ARCH:v851s = "arm"
 
 python c2a_uboot_install_common_files() {
     import pathlib
@@ -355,8 +353,6 @@ COMPATIBLE_MACHINE:append = "|v851s"
 FILES:${PN}:append:v851s = " ${libdir}/u-boot-v851s3"
 
 # V821 uses U-Boot for both flash SPL and FEL recovery.
-UBOOT_MACHINE:v821 = "v821_defconfig"
-UBOOT_ARCH:v821 = "riscv"
 UBOOT_BINARY:v821 = "v821-main/spl/sunxi-spl.bin"
 COMPATIBLE_MACHINE:append:v821 = "|woo|v821"
 

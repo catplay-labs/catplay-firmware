@@ -945,7 +945,7 @@ CONFIG_MTD=y
 #
 # Partition parsers
 #
-# CONFIG_MTD_CMDLINE_PARTS is not set
+CONFIG_MTD_CMDLINE_PARTS=y
 CONFIG_MTD_OF_PARTS=y
 # CONFIG_MTD_REDBOOT_PARTS is not set
 # end of Partition parsers
@@ -959,6 +959,7 @@ CONFIG_MTD_BLOCK=y
 #
 # Note that in some cases UBI block is preferred. See MTD_UBI_BLOCK.
 #
+CONFIG_MTD_FIT_RO=y
 CONFIG_MTD_BLOCK_BBT_RO=y
 CONFIG_MTD_BLOCK_BBT_RO_BLOCK_SIZE=4096
 # CONFIG_FTL is not set
