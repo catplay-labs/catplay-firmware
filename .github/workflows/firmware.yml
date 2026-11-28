@@ -5,6 +5,10 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
+      machine-ak3918av130-aic8800d80:
+        description: Build ak3918av130-aic8800d80 and recovery
+        type: boolean
+        default: true
       machine-x1600-aic8800d80:
         description: Build x1600-aic8800d80 and recovery
         type: boolean
@@ -80,6 +84,7 @@ jobs:
         env:
           MACHINE_SELECTION: >-
             {
+              "ak3918av130-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-ak3918av130-aic8800d80 }},
               "x1600-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-x1600-aic8800d80 }},
               "v821b-rtl8733bs": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-rtl8733bs }},
               "v851s3-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v851s3-aic8800d80 }},
