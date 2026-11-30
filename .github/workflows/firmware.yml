@@ -521,7 +521,7 @@ jobs:
   cleanup:
     name: Remove intermediate workflow artifacts
     needs: [source, image, hashserv-merge, build, pack]
-    if: ${{ always() }}
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' && always() }}
     runs-on: ubuntu-24.04
     environment: Release
     permissions:
