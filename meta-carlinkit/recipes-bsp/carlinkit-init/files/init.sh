@@ -1,2 +1,0 @@
-
-carlinkit_otalib ultraboot
