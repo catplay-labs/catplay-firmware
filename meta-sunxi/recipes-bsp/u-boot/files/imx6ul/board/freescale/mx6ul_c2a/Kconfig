@@ -1,0 +1,20 @@
+if TARGET_MX6UL_C2A
+
+config SYS_BOARD
+	default "mx6ul_c2a"
+
+config SYS_VENDOR
+	default "freescale"
+
+config SYS_CONFIG_NAME
+	default "mx6ul_c2a"
+
+config TEXT_BASE
+	default 0x87800000
+
+config C2A_IMX6UL_UBOOT_STAGING
+	bool "Chainloaded C2A staging U-Boot"
+	help
+	  Boot Linux from fitImage.stage.c2a on USB after chainloading U-Boot
+	  from RAM. The automatic boot path does not read a kernel from SPI NOR.
+endif

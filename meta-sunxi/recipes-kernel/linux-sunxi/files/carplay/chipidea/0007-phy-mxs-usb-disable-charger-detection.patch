@@ -1,0 +1,17 @@
+Subject: [PATCH] phy: mxs-usb: skip charger detection on i.MX6UL
+
+Keep the C2A i.MX6UL charger-detection bypass without changing other MXS PHY variants.
+
+Upstream-Status: Inappropriate [C2A USB role behavior]
+
+--- a/drivers/usb/phy/phy-mxs-usb.c
++++ b/drivers/usb/phy/phy-mxs-usb.c
+@@ -728,7 +728,7 @@
+ 	void __iomem *base = phy->io_priv;
+ 	enum usb_charger_type chgr_type = UNKNOWN_TYPE;
+ 
+-	if (!regmap)
++	if (!regmap || is_imx6ul_phy(mxs_phy))
+ 		return UNKNOWN_TYPE;
+ 
+ 	if (mxs_charger_data_contact_detect(mxs_phy))

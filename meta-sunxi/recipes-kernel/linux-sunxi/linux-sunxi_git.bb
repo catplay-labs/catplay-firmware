@@ -157,6 +157,14 @@ SRC_URI:append:x1600-aic8800d80 = " file://x1600-aic8800d80_defconfig"
 # Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"
 
+SRC_URI:append = " file://drivers/bluetooth/0009-btbcm-recognize-BCM4358A3.patch"
+SRC_URI:append = " \
+    file://carplay/chipidea/0004-Ignore-VBUS-detection-requirement-in-gadget-mode-on-.patch \
+    file://carplay/chipidea/0007-phy-mxs-usb-disable-charger-detection.patch \
+    file://carplay/chipidea/0010-chipidea-fix-role-switch-delay.patch \
+    file://imx/0003-Fix-early-UART-for-IMX6.patch \
+"
+
 # Keep Anyka patches last for every machine.
 require linux-sunxi-anyka.inc
 

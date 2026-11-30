@@ -1,0 +1,4 @@
+# Load above the USB FIT buffer and below the relocated production U-Boot.
+CONFIG_TEXT_BASE=0x84000000
+CONFIG_C2A_IMX6UL_UBOOT_STAGING=y
+CONFIG_BOOTCOMMAND="run usb_boot"

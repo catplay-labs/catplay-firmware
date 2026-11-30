@@ -1,0 +1,43 @@
+/dts-v1/;
+
+/ {
+    description = "Carlinkit i.MX6UL staging U-Boot";
+    #address-cells = <1>;
+
+    images {
+        uboot-stage {
+            description = "U-Boot staging";
+            data = /incbin/("u-boot.bin");
+            type = "kernel";
+            arch = "arm";
+            /* Use ARM bootm's Linux handoff to quiesce the previous U-Boot. */
+            os = "linux";
+            compression = "none";
+            load = <@ADDRESS@>;
+            entry = <@ADDRESS@>;
+            hash-1 {
+                algo = "crc32";
+            };
+        };
+
+        handoff-fdt {
+            description = "i.MX6UL ARM handoff device tree";
+            data = /incbin/("dts/dt.dtb");
+            type = "flat_dt";
+            arch = "arm";
+            compression = "none";
+            hash-1 {
+                algo = "crc32";
+            };
+        };
+    };
+
+    configurations {
+        default = "staging";
+        staging {
+            description = "Run staging U-Boot from RAM";
+            kernel = "uboot-stage";
+            fdt = "handoff-fdt";
+        };
+    };
+};

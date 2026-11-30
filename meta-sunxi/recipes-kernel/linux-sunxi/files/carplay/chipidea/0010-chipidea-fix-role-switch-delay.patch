@@ -1,0 +1,18 @@
+Subject: [PATCH] usb: chipidea: skip the VBUS drop wait when VBUS is forced active
+
+Preserve the C2A role-switch workaround on i.MX6UL, where the
+platform data requests forced VBUS. Keep the existing wait on other
+controllers that use physical VBUS detection.
+
+Upstream-Status: Inappropriate [C2A USB role behavior]
+
+--- a/drivers/usb/chipidea/otg.c
++++ b/drivers/usb/chipidea/otg.c
+@@ -191,6 +191,7 @@
+ 		ci_role_stop(ci);
+ 
+ 		if (role == CI_ROLE_GADGET && !ci->role_switch &&
++		    !(ci->platdata->flags & CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS) &&
+ 		    IS_ERR(ci->platdata->vbus_extcon.edev))
+ 			/*
+ 			 * Wait vbus lower than OTGSC_BSV before connecting
