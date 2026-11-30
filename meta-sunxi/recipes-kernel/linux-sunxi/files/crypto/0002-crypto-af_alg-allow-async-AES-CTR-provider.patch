@@ -14,12 +14,12 @@ ctr(aes-lib).
  1 file changed, 4 insertions(+)
 
 diff --git a/crypto/algif_skcipher.c b/crypto/algif_skcipher.c
-index 000000000000..111111111111 100644
+index 291dbd698..0b8e6b70f 100644
 --- a/crypto/algif_skcipher.c
 +++ b/crypto/algif_skcipher.c
-@@ -311,8 +311,12 @@ static void *skcipher_bind(const char *name)
- {
- 	u32 mask = AF_ALG_CRYPTOAPI_MASK;
+@@ -339,6 +339,10 @@ static void *skcipher_bind(const char *name)
+ 	if (err)
+ 		return ERR_PTR(err);
  
 +	/* The recv path waits for async skcipher requests to complete. */
 +	if (!strcmp(name, "ctr(aes)"))
@@ -28,7 +28,3 @@ index 000000000000..111111111111 100644
  	if (strcmp(name, "cbc(paes)") == 0)
  		mask = 0;
  
- 	return crypto_alloc_skcipher(name, 0, mask);
- }
--- 
-2.45.2

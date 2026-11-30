@@ -6,27 +6,34 @@ The V821 system DMA has a separate MBUS enable clock which must be
 enabled before the DMA provider is registered.
 
 diff --git a/drivers/dma/sun6i-dma.c b/drivers/dma/sun6i-dma.c
+index 90581a5ef..c93ac9038 100644
 --- a/drivers/dma/sun6i-dma.c
 +++ b/drivers/dma/sun6i-dma.c
-@@ -121,3 +121,4 @@ struct sun6i_dma_config {
+@@ -144,6 +144,7 @@ struct sun6i_dma_config {
+ 	u32 dst_addr_widths;
  	bool has_high_addr;
  	bool has_mbus_clk;
 +	bool has_mbus_en_clk;
  };
-@@ -181,3 +181,4 @@ struct sun6i_dma_dev {
+ 
+ /*
+@@ -198,6 +199,7 @@ struct sun6i_dma_dev {
+ 	void __iomem		*base;
  	struct clk		*clk;
  	struct clk		*clk_mbus;
 +	struct clk		*clk_mbus_en;
  	int			irq;
-@@ -1318,6 +1318,7 @@ static struct sun6i_dma_config sun300i_v821_dma_cfg = {
- 	.dst_addr_widths   = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
- 				     BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
+ 	spinlock_t		lock;
+ 	struct reset_control	*rstc;
+@@ -1310,6 +1312,7 @@ static struct sun6i_dma_config sun300i_v821_dma_cfg = {
  				     BIT(DMA_SLAVE_BUSWIDTH_4_BYTES) |
  				     BIT(DMA_SLAVE_BUSWIDTH_8_BYTES),
  	.has_mbus_clk = true,
 +	.has_mbus_en_clk = true,
  };
-@@ -1357,4 +1357,12 @@ static int sun6i_dma_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id sun6i_dma_match[] = {
+@@ -1363,6 +1366,14 @@ static int sun6i_dma_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -39,7 +46,9 @@ diff --git a/drivers/dma/sun6i-dma.c b/drivers/dma/sun6i-dma.c
 +	}
 +
  	sdc->rstc = devm_reset_control_get(&pdev->dev, NULL);
-@@ -1434,10 +1434,18 @@ static int sun6i_dma_probe(struct platform_device *pdev)
+ 	if (IS_ERR(sdc->rstc)) {
+ 		dev_err(&pdev->dev, "No reset controller specified\n");
+@@ -1469,11 +1480,19 @@ static int sun6i_dma_probe(struct platform_device *pdev)
  		goto err_reset_assert;
  	}
  
@@ -59,11 +68,14 @@ diff --git a/drivers/dma/sun6i-dma.c b/drivers/dma/sun6i-dma.c
 +			goto err_mbus_en_clk_disable;
  		}
  	}
-@@ -1455,4 +1478,7 @@ static int sun6i_dma_probe(struct platform_device *pdev)
- 	err_mbus_clk_disable:
+ 
+@@ -1508,6 +1527,9 @@ static int sun6i_dma_probe(struct platform_device *pdev)
+ 	sun6i_kill_tasklet(sdc);
+ err_mbus_clk_disable:
  	clk_disable_unprepare(sdc->clk_mbus);
 +err_mbus_en_clk_disable:
 +	if (sdc->cfg->has_mbus_en_clk)
 +		clk_disable_unprepare(sdc->clk_mbus_en);
  err_clk_disable:
  	clk_disable_unprepare(sdc->clk);
+ err_reset_assert:

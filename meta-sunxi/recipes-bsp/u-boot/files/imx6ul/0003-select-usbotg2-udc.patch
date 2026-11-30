@@ -1,0 +1,57 @@
+Subject: [PATCH] usb: ehci: select the peripheral port for C2A fastboot
+
+Upstream-Status: Inappropriate [C2A board-specific USB routing]
+
+diff --git a/drivers/usb/host/usb-uclass.c b/drivers/usb/host/usb-uclass.c
+--- a/drivers/usb/host/usb-uclass.c
++++ b/drivers/usb/host/usb-uclass.c
+@@ -15,6 +15,7 @@
+ #include <log.h>
+ #include <memalign.h>
+ #include <usb.h>
++#include <linux/usb/otg.h>
+ #include <dm/device-internal.h>
+ #include <dm/lists.h>
+ #include <dm/uclass-internal.h>
+@@ -478,6 +478,23 @@
+ 	return ret;
+ }
+ 
++static int usb_find_ehci_gadget(struct udevice **dev)
++{
++	int ret = uclass_find_first_device(UCLASS_USB, dev);
++
++	if (!IS_ENABLED(CONFIG_TARGET_MX6UL_C2A))
++		return ret;
++
++	/* USB-A is host-only on C2A. Use the controller wired to USB-C. */
++	while (!ret && *dev) {
++		if (usb_get_dr_mode(dev_ofnode(*dev)) == USB_DR_MODE_PERIPHERAL)
++			return 0;
++		uclass_find_next_device(dev);
++	}
++
++	return ret ? ret : -ENODEV;
++}
++
+ int usb_setup_ehci_gadget(struct ehci_ctrl **ctlrp)
+ {
+ 	struct usb_plat *plat;
+@@ -485,7 +502,7 @@
+ 	int ret;
+ 
+ 	/* Find the old device and remove it */
+-	ret = uclass_find_first_device(UCLASS_USB, &dev);
++	ret = usb_find_ehci_gadget(&dev);
+ 	if (ret)
+ 		return ret;
+ 	ret = device_remove(dev, DM_REMOVE_NORMAL);
+@@ -508,7 +525,7 @@
+ 	int ret;
+ 
+ 	/* Find the old device and remove it */
+-	ret = uclass_find_first_device(UCLASS_USB, &dev);
++	ret = usb_find_ehci_gadget(&dev);
+ 	if (ret)
+ 		return ret;
+ 	ret = device_remove(dev, DM_REMOVE_NORMAL);

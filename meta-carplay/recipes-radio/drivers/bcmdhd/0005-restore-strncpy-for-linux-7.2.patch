@@ -1,0 +1,96 @@
+From dfe591ca1f7e6119c5162bbcc79ccaf032afb823 Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Tue, 1 Sep 2026 05:58:59 +0200
+Subject: [PATCH] Fix build on Linux 7.2: provide strncpy(), which the kernel
+ removed
+
+Building bcmdhd-sdio 101.10.591.52.27-6 against 7.2.2 fails:
+
+    dhd_linux.c:9925:17: error: implicit declaration of function 'strncpy'
+    ./include/bcmutils.h:34:57: error: implicit declaration of function 'strncpy'
+       34 | #define bcm_strncpy_s(dst, noOfElements, src, count) \
+            strncpy((dst), (src), (count))
+
+Linux 7.2 removed strncpy() outright, having long deprecated it in favour of
+strscpy(): the declaration is gone from <linux/string.h>, where the name now
+survives only in comments pointing at the replacements, and the implementation
+is gone from lib/string.c. So this is not merely a missing prototype -- the
+symbol does not exist and the module would not link either.
+
+Provide the function the kernel used to, byte for byte the pre-removal
+lib/string.c implementation, in linuxver.h behind a version gate. That header
+is reachable from all 16 files in the driver that call strncpy() -- directly
+from dhd_linux.c, and for example through dhd_pktlog.h -> dhd.h -> bcmutils.h
+-> hnd_pktpool.h -> osl.h -> linux_pkt.h from dhd_common.c -- so one definition
+covers the 42 call sites plus every use of the bcm_strncpy_s() macro, and no
+vendor source needs touching.
+
+Converting the call sites to strscpy() would not be equivalent. strscpy()
+always NUL-terminates and never pads; strncpy() pads the remainder of the
+destination with NULs and may leave it unterminated. Several call sites copy
+into fixed-size fields later treated as padded buffers, so that swap would be a
+silent behaviour change in vendor code, unverifiable without the hardware.
+BCMDHD_HAVE_STRNCPY suppresses the shim on a kernel that still has its own.
+
+The shim was differential-tested against libc strncpy over 105 combinations of
+source string and count, into poisoned buffers, comparing the full destination
+and the return value: byte-identical in every case, padding and non-termination
+included.
+
+Caveat: not built against a real 7.2 tree here. The failing CI job showed
+strncpy as its only error, but the build stops at the first failing objects, so
+later files may hold further 7.2 incompatibilities that never got the chance to
+surface.
+
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+
+Upstream-Status: Backport [https://github.com/armbian/bcmdhd-dkms/commit/dfe591ca1f7e6119c5162bbcc79ccaf032afb823]
+
+diff --git a/include/linuxver.h b/include/linuxver.h
+index 2440917..b07646a 100755
+--- a/include/linuxver.h
++++ b/include/linuxver.h
+@@ -43,6 +43,43 @@
+ #include <typedefs.h>
+ #include <linux/version.h>
+ 
++/*
++ * Linux 7.2 removed strncpy(): both the declaration in <linux/string.h> and the
++ * implementation in lib/string.c are gone, the API having been deprecated in
++ * favour of strscpy(). This driver calls strncpy() in 42 places, plus wherever
++ * bcm_strncpy_s() from bcmutils.h is used, so without it the build fails with
++ * "implicit declaration of function 'strncpy'" and then would not link.
++ *
++ * Provide what the kernel used to, byte for byte the pre-removal lib/string.c
++ * implementation. Converting the call sites to strscpy() instead is not
++ * equivalent: strscpy() always NUL-terminates and never pads, whereas strncpy()
++ * pads the remainder of the destination with NULs and may leave it
++ * unterminated. Several call sites here copy into fixed-size fields that are
++ * later handled as padded buffers, so switching would be a silent behaviour
++ * change in vendor code we cannot properly test.
++ *
++ * linuxver.h is reachable from every file in the driver that calls strncpy(),
++ * so this single definition covers all of them. Define BCMDHD_HAVE_STRNCPY to
++ * suppress it on a kernel that still provides its own.
++ */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0) && !defined(BCMDHD_HAVE_STRNCPY)
++#include <linux/string.h>
++#undef strncpy
++static inline char *strncpy(char *dest, const char *src, size_t count)
++{
++	char *tmp = dest;
++
++	while (count) {
++		if ((*tmp = *src) != '\0')
++			src++;
++		tmp++;
++		count--;
++	}
++
++	return dest;
++}
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0) */
++
+ #ifndef RHEL_RELEASE_CODE
+ #define RHEL_RELEASE_CODE	(0)
+ #endif

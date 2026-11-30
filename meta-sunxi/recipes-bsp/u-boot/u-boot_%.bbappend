@@ -502,3 +502,4 @@ do_deploy:v821() {
 FILES:${PN}:append:v821 = " ${libdir}/u-boot-v821"
 
 require u-boot-x1600.inc
+require u-boot-imx6ul.inc

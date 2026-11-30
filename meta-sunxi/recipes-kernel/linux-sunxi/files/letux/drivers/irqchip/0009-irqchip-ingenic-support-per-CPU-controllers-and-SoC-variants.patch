@@ -35,7 +35,7 @@ index 27d8c7f87dadecce65eec4a9424edc6c732127b2..349ad050060d15731f9501fbd06384e0
   */
  
  #include <linux/errno.h>
-@@ -12,149 +13,312 @@
+@@ -12,149 +13,313 @@
  #include <linux/irqchip.h>
  #include <linux/of_address.h>
  #include <linux/of_irq.h>
@@ -310,7 +310,8 @@ index 27d8c7f87dadecce65eec4a9424edc6c732127b2..349ad050060d15731f9501fbd06384e0
 +	if (IS_ERR(intc))
 +		return PTR_ERR(intc);
 +
-+	domain = irq_domain_add_linear(np, num_chips * 32, &irq_generic_chip_ops, NULL);
++	domain = irq_domain_create_linear(of_fwnode_handle(np), num_chips * 32,
++					  &irq_generic_chip_ops, NULL);
  	if (!domain) {
 -		err = -ENOMEM;
 -		goto out_unmap_base;

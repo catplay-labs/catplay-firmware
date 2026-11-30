@@ -251,7 +251,7 @@ index 000000000..b897c2a93
 +	writel_relaxed(0, ak3918_intc_base + AK3918_TOP_FIQ_MASK);
 +	ak3918_posted_write_flush();
 +
-+	ak3918_intc_domain = irq_domain_add_linear(node,
++	ak3918_intc_domain = irq_domain_create_linear(of_fwnode_handle(node),
 +						   AK3918_NR_IRQS, &ak3918_irq_domain_ops, NULL);
 +	if (!ak3918_intc_domain)
 +		return -ENOMEM;

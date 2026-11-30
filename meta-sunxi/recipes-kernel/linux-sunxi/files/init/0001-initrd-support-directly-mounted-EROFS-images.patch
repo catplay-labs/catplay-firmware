@@ -16,7 +16,7 @@ Upstream-Status: Pending
  create mode 100644 init/initrd_blk.c
 
 diff --git a/include/linux/root_dev.h b/include/linux/root_dev.h
-index 847c9a06101b..3d9507a32bfc 100644
+index 847c9a061..3d9507a32 100644
 --- a/include/linux/root_dev.h
 +++ b/include/linux/root_dev.h
 @@ -11,6 +11,7 @@ enum {
@@ -28,7 +28,7 @@ index 847c9a06101b..3d9507a32bfc 100644
  
  extern dev_t ROOT_DEV;
 diff --git a/include/uapi/linux/major.h b/include/uapi/linux/major.h
-index 4e5f2b3a3d54..5fa4f8b6c43d 100644
+index 4e5f2b3a3..5fa4f8b6c 100644
 --- a/include/uapi/linux/major.h
 +++ b/include/uapi/linux/major.h
 @@ -175,4 +175,6 @@
@@ -39,7 +39,7 @@ index 4e5f2b3a3d54..5fa4f8b6c43d 100644
 +
  #endif
 diff --git a/init/Makefile b/init/Makefile
-index d6f75d8907e0..5611da1625e7 100644
+index d6f75d890..5611da162 100644
 --- a/init/Makefile
 +++ b/init/Makefile
 @@ -18,6 +18,7 @@ obj-y                          += init_task.o
@@ -51,7 +51,7 @@ index d6f75d8907e0..5611da1625e7 100644
  
  #
 diff --git a/init/do_mounts.c b/init/do_mounts.c
-index 95e0b3a0f711..07aa0d707097 100644
+index b088021b1..f28297ef3 100644
 --- a/init/do_mounts.c
 +++ b/init/do_mounts.c
 @@ -439,6 +439,8 @@ static dev_t __init parse_root_device(char *root_device_name)
@@ -75,7 +75,7 @@ index 95e0b3a0f711..07aa0d707097 100644
   * Prepare the namespace - decide what/where to mount, load ramdisks, etc.
   */
 diff --git a/init/do_mounts.h b/init/do_mounts.h
-index a386ee5314c9..88cc1b80ad51 100644
+index a386ee531..88cc1b80a 100644
 --- a/init/do_mounts.h
 +++ b/init/do_mounts.h
 @@ -40,3 +40,5 @@ static inline void init_flush_fput(void)
@@ -86,7 +86,7 @@ index a386ee5314c9..88cc1b80ad51 100644
 +bool __init is_root_initrd(void);
 \ No newline at end of file
 diff --git a/init/do_mounts_initrd.c b/init/do_mounts_initrd.c
-index 892e69ab41c4..204d964f1c83 100644
+index 892e69ab4..204d964f1 100644
 --- a/init/do_mounts_initrd.c
 +++ b/init/do_mounts_initrd.c
 @@ -48,6 +48,11 @@ early_param("initrd", early_initrd);
@@ -102,7 +102,7 @@ index 892e69ab41c4..204d964f1c83 100644
  		/*
  		 * Load the initrd data into /dev/ram0.
 diff --git a/init/do_mounts_rd.c b/init/do_mounts_rd.c
-index 48bfab2fc62f..d9ca46cdd900 100644
+index 48bfab2fc..d9ca46cdd 100644
 --- a/init/do_mounts_rd.c
 +++ b/init/do_mounts_rd.c
 @@ -12,6 +12,7 @@
@@ -192,10 +192,10 @@ index 48bfab2fc62f..d9ca46cdd900 100644
  
  successful_load:
 diff --git a/init/initramfs.c b/init/initramfs.c
-index 20a18fcda48e..730bc20be641 100644
+index 3cee8b50a..da59597d3 100644
 --- a/init/initramfs.c
 +++ b/init/initramfs.c
-@@ -701,6 +701,11 @@ static void __init populate_initrd_image(char *err)
+@@ -702,6 +702,11 @@ static void __init populate_initrd_image(char *err)
  	struct file *file;
  	loff_t pos = 0;
  
@@ -207,9 +207,9 @@ index 20a18fcda48e..730bc20be641 100644
  	printk(KERN_INFO "rootfs image is not initramfs (%s); looks like an initrd\n",
  			err);
  	file = filp_open("/initrd.image", O_WRONLY|O_CREAT|O_LARGEFILE, 0700);
-@@ -743,20 +748,22 @@ static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
- done:
- 	security_initramfs_populated();
+@@ -749,20 +754,22 @@ static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
+ 		security_initramfs_populated();
+ 	}
  
 +	do_retain_initrd |= is_root_initrd();
 +
@@ -234,7 +234,7 @@ index 20a18fcda48e..730bc20be641 100644
  }
 diff --git a/init/initrd_blk.c b/init/initrd_blk.c
 new file mode 100644
-index 000000000000..72d49c844488
+index 000000000..3a69227ba
 --- /dev/null
 +++ b/init/initrd_blk.c
 @@ -0,0 +1,241 @@
