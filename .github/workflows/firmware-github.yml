@@ -16,11 +16,11 @@ on:
       machine-x1600-aic8800d80:
         description: Build x1600-aic8800d80 and recovery
         type: boolean
-        default: false
+        default: true
       machine-v821b-rtl8733bs:
         description: Build v821b-rtl8733bs and recovery
         type: boolean
-        default: false
+        default: true
       machine-v821b-aic8800d80:
         description: Build v821b-aic8800d80 and recovery
         type: boolean
@@ -28,19 +28,19 @@ on:
       machine-v851s3-aic8800d80:
         description: Build v851s3-aic8800d80 and recovery
         type: boolean
-        default: false
+        default: true
       machine-v553-aic8800d80:
         description: Build v553-aic8800d80 and recovery
         type: boolean
-        default: false
+        default: true
       github-release-prerelease:
         description: GitHub release is prerelease
         type: boolean
-        default: true
+        default: false
       release-tag-prerelease:
         description: Release tag is prerelease (-preN suffix)
         type: boolean
-        default: true
+        default: false
       catplay-ref:
         description: CatPlay source branch, tag or commit
         required: true
@@ -65,8 +65,8 @@ jobs:
     if: ${{ github.repository != 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     env:
-      GITHUB_RELEASE_PRERELEASE: ${{ inputs.github-release-prerelease || false }}
-      TAG_PRERELEASE: ${{ inputs.release-tag-prerelease || false }}
+      GITHUB_RELEASE_PRERELEASE: ${{ inputs.github-release-prerelease || true }}
+      TAG_PRERELEASE: ${{ inputs.release-tag-prerelease || true }}
       CATPLAY_REF: ${{ inputs.catplay-ref || 'master' }}
       # Optional: only needed if CATPLAY_REPOSITORY points at a private repository.
       CATPLAY_ACCESS_TOKEN: ${{ secrets.CATPLAY_ACCESS_TOKEN }}
@@ -89,13 +89,13 @@ jobs:
       - name: Prepare machine matrix
         id: matrix
         env:
-          MACHINE_SELECTION: >-
+          MACHINE_SELECTION: >- # Hard-coded true or false values so selection can work
             {
-              "x1600-aic8800d80": ${{ inputs.machine-x1600-aic8800d80 }},
-              "v821b-aic8800d80": ${{ inputs.machine-v821b-aic8800d80 }},
-              "v821b-rtl8733bs": ${{ inputs.machine-v821b-rtl8733bs }},
-              "v851s3-aic8800d80": ${{ inputs.machine-v851s3-aic8800d80 }},
-              "v553-aic8800d80": ${{ inputs.machine-v553-aic8800d80 }}
+              "x1600-aic8800d80": ${{ inputs.machine-x1600-aic8800d80 || false }},
+              "v821b-aic8800d80": ${{ inputs.machine-v821b-aic8800d80 || true}},
+              "v821b-rtl8733bs": ${{ inputs.machine-v821b-rtl8733bs || false }},
+              "v851s3-aic8800d80": ${{ inputs.machine-v851s3-aic8800d80 || false }},
+              "v553-aic8800d80": ${{ inputs.machine-v553-aic8800d80 || false }}
             }
         run: |
           machines=$(jq -ce '
