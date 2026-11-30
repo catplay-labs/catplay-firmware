@@ -36,11 +36,11 @@ on:
       github-release-prerelease:
         description: GitHub release is prerelease
         type: boolean
-        default: false
+        default: true
       release-tag-prerelease:
         description: Release tag is prerelease (-preN suffix)
         type: boolean
-        default: false
+        default: true
       catplay-ref:
         description: CatPlay source branch, tag or commit
         required: true
@@ -60,10 +60,9 @@ env:
   CATPLAY_REPOSITORY: ${{ vars.CATPLAY_REPOSITORY || 'catplay-labs/catplay' }}
 
 jobs:
-  run-elsewhere:
+  source:
     name: Prepare sources and release metadata
-#    if: ${{ github.repository != 'catplay-labs/catplay-firmware' }}
-    if: github.repository != 'catplay-labs/catplay-firmware'
+    if: ${{ github.repository != 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     env:
       GITHUB_RELEASE_PRERELEASE: ${{ inputs.github-release-prerelease || false }}
@@ -92,11 +91,11 @@ jobs:
         env:
           MACHINE_SELECTION: >-
             {
-              "x1600-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-x1600-aic8800d80 }},
-              "v821b-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-aic8800d80 }},
-              "v821b-rtl8733bs": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-rtl8733bs }},
-              "v851s3-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v851s3-aic8800d80 }},
-              "v553-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v553-aic8800d80 }}
+              "x1600-aic8800d80": ${{ inputs.machine-x1600-aic8800d80 }},
+              "v821b-aic8800d80": ${{ inputs.machine-v821b-aic8800d80 }},
+              "v821b-rtl8733bs": ${{ inputs.machine-v821b-rtl8733bs }},
+              "v851s3-aic8800d80": ${{ inputs.machine-v851s3-aic8800d80 }},
+              "v553-aic8800d80": ${{ inputs.machine-v553-aic8800d80 }}
             }
         run: |
           machines=$(jq -ce '
@@ -224,14 +223,14 @@ jobs:
 
   build:
     name: Build ${{ matrix.machine }}
-    needs: [run-elsewhere, image]
+    needs: [source, image]
     runs-on: ${{ vars.FIRMWARE_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 350   # GitHub-hosted jobs are capped at 360
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(needs.run-elsewhere.outputs.max-parallel-builds) }}
+      max-parallel: ${{ fromJSON(needs.source.outputs.max-parallel-builds) }}
       matrix:
-        machine: ${{ fromJSON(needs.run-elsewhere.outputs.machines) }}
+        machine: ${{ fromJSON(needs.source.outputs.machines) }}
     env:
       NO_COLOR: '1'
       MACHINE: ${{ matrix.machine }}
@@ -312,8 +311,6 @@ jobs:
             --alias "ci-$MACHINE" \
             --cached-image catplay-bitbake:ci \
             --machine "$MACHINE" \
-            --downloads-dir "$YOCTO_CACHE/downloads" \
-            --sstate-dir "$YOCTO_CACHE/sstate-cache" \
             --no-keep-container \
             --artifacts-output "$RUNNER_TEMP/firmware-artifacts" \
             "${mirror_args[@]}"
@@ -363,7 +360,7 @@ jobs:
 
   pack:
     name: Pack and publish firmware release
-    needs: [run-elsewhere, build]
+    needs: [source, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # GITHUB_TOKEN pushes the tag and creates the release
@@ -381,7 +378,7 @@ jobs:
       - name: Join recovery and regular variants
         shell: bash
         env:
-          MACHINES_JSON: ${{ needs.run-elsewhere.outputs.machines }}
+          MACHINES_JSON: ${{ needs.source.outputs.machines }}
         run: |
           mkdir -p artifacts
           # Recovery contributes tools and images, then the regular machine
@@ -444,7 +441,7 @@ jobs:
 
   cleanup:
     name: Remove intermediate workflow artifacts
-    needs: [run-elsewhere, image, build, pack]
+    needs: [source, image, build, pack]
     if: ${{ always() && github.repository != 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     permissions:
