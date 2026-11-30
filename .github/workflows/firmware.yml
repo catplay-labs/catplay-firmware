@@ -54,7 +54,7 @@ concurrency:
 jobs:
   source:
     name: Prepare sources and release metadata
-    if: github.repository == 'catplay-labs/catplay-firmware'
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     environment: Release
     env:
@@ -199,6 +199,7 @@ jobs:
 
   image:
     name: Build shared BitBake image
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     environment: Release
     outputs:
@@ -293,6 +294,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.machine }}
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     needs: [source, image]
     environment: Release
     runs-on: ${{ vars.FIRMWARE_RUNNER || 'ubuntu-24.04' }}
