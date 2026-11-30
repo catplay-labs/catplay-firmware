@@ -9,27 +9,12 @@ into the V851S layout before submission. Allocate enough coherent memory for
 the V851S task shared with the CE 2.3 TRNG path.
 
 ---
---- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
-+++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
-@@ -773,7 +773,7 @@
- 	while (i >= 0) {
- 		crypto_engine_exit(ce->chanlist[i].engine);
- 		if (ce->chanlist[i].tl)
--			dma_free_coherent(ce->dev, sizeof(struct ce_task),
-+			dma_free_coherent(ce->dev, (sun8i_ce_is_v23(ce) ? sizeof(struct ce23_hash_task) : sizeof(struct ce_task)),
- 					  ce->chanlist[i].tl,
- 					  ce->chanlist[i].t_phy);
- 		i--;
-@@ -720,4 +720,4 @@
- 		ce->chanlist[i].tl = dma_alloc_coherent(ce->dev,
--							sizeof(struct ce_task),
-+							(sun8i_ce_is_v23(ce) ? sizeof(struct ce23_hash_task) : sizeof(struct ce_task)),
- 							&ce->chanlist[i].t_phy,
- 							GFP_KERNEL);
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
+index d39520d57..974142ae2 100644
 --- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
 +++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
-@@ -143,6 +143,44 @@
- 	}
+@@ -131,6 +131,44 @@ static int sun8i_ce_cipher_fallback(struct skcipher_request *areq)
+ 	return err;
  }
  
 +static void sun8i_ce_store_addr40(u8 dst[5], dma_addr_t addr)
@@ -73,7 +58,7 @@ the V851S task shared with the CE 2.3 TRNG path.
  static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  				   struct ce_task *cet)
  {
-@@ -284,6 +322,14 @@
+@@ -272,6 +310,14 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  
  	rctx->nr_sgs = ns;
  	rctx->nr_sgd = nd;
@@ -88,7 +73,7 @@ the V851S task shared with the CE 2.3 TRNG path.
  	return 0;
  
  theend_sgs:
-@@ -350,7 +396,7 @@
+@@ -333,7 +379,7 @@ static void sun8i_ce_cipher_unprepare(struct skcipher_request *areq,
  	}
  
  	if (areq->iv && ivsize > 0) {
@@ -97,3 +82,25 @@ the V851S task shared with the CE 2.3 TRNG path.
  			dma_unmap_single(ce->dev, rctx->addr_iv, ivsize,
  					 DMA_TO_DEVICE);
  		offset = areq->cryptlen - ivsize;
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
+index d00428e12..44d038858 100644
+--- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
++++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
+@@ -712,7 +712,7 @@ static void sun8i_ce_free_chanlist(struct sun8i_ce_dev *ce, int i)
+ 	while (i >= 0) {
+ 		crypto_engine_exit(ce->chanlist[i].engine);
+ 		if (ce->chanlist[i].tl)
+-			dma_free_coherent(ce->dev, sizeof(struct ce_task),
++			dma_free_coherent(ce->dev, (sun8i_ce_is_v23(ce) ? sizeof(struct ce23_hash_task) : sizeof(struct ce_task)),
+ 					  ce->chanlist[i].tl,
+ 					  ce->chanlist[i].t_phy);
+ 		i--;
+@@ -747,7 +747,7 @@ static int sun8i_ce_allocate_chanlist(struct sun8i_ce_dev *ce)
+ 			goto error_engine;
+ 		}
+ 		ce->chanlist[i].tl = dma_alloc_coherent(ce->dev,
+-							sizeof(struct ce_task),
++							(sun8i_ce_is_v23(ce) ? sizeof(struct ce23_hash_task) : sizeof(struct ce_task)),
+ 							&ce->chanlist[i].t_phy,
+ 							GFP_KERNEL);
+ 		if (!ce->chanlist[i].tl) {

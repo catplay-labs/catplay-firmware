@@ -1,0 +1,25 @@
+From 652ceed6f47234d62564906a136718ca19aca88d Mon Sep 17 00:00:00 2001
+From: EvilOlaf <werner@armbian.com>
+Date: Tue, 16 Jun 2026 04:29:06 +0000
+Subject: [PATCH] fix: Linux 7.1 cfg80211 API compatibility - fix dump_station
+ call
+
+
+Upstream-Status: Backport [https://github.com/armbian/bcmdhd-dkms/commit/652ceed6f47234d62564906a136718ca19aca88d]
+
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+index d5e4f0f..7d199ab 100755
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -9292,7 +9292,11 @@ wl_cfg80211_dump_station(struct wiphy *wiphy, struct net_device *ndev,
+ 
+ 	if (idx < le32_to_cpu(cfg->assoclist.count)) {
+ 		(void)memcpy_s(mac, ETH_ALEN, cfg->assoclist.mac[idx], ETH_ALEN);
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
++		return wl_cfg80211_get_station(wiphy, ndev->ieee80211_ptr, mac, sinfo);
++#else
+ 		return wl_cfg80211_get_station(wiphy, ndev, mac, sinfo);
++#endif
+ 	}
+ 
+ 	return -ENOENT;

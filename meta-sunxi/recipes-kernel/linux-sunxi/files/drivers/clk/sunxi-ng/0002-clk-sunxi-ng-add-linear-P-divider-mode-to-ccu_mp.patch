@@ -12,11 +12,12 @@ diff --git a/drivers/clk/sunxi-ng/ccu_common.h b/drivers/clk/sunxi-ng/ccu_common
 index bbec283b9d99..1c4fa24d18ce 100644
 --- a/drivers/clk/sunxi-ng/ccu_common.h
 +++ b/drivers/clk/sunxi-ng/ccu_common.h
-@@ -21,6 +21,7 @@
+@@ -21,7 +21,8 @@
  #define CCU_FEATURE_CLOSEST_RATE	BIT(9)
  #define CCU_FEATURE_DUAL_DIV		BIT(10)
  #define CCU_FEATURE_UPDATE_BIT		BIT(11)
-+#define CCU_FEATURE_MP_NO_INDEX_MODE	BIT(12)
+ #define CCU_FEATURE_IOSC_CALIBRATION	BIT(12)
++#define CCU_FEATURE_MP_NO_INDEX_MODE	BIT(13)
  
  /* MMC timing mode switch bit */
  #define CCU_MMC_NEW_TIMING_MODE		BIT(30)

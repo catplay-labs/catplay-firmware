@@ -8,9 +8,11 @@ and recheck LOCK. Preserve abort handling and leave CPU on bypass if
 the PLL cannot be safely restored.
 
 diff -ruN a/drivers/clk/sunxi-ng/Kconfig b/drivers/clk/sunxi-ng/Kconfig
---- a/drivers/clk/sunxi-ng/Kconfig	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/Kconfig	2026-10-06 22:28:21
-@@ -12,6 +12,16 @@
+diff --git a/drivers/clk/sunxi-ng/Kconfig b/drivers/clk/sunxi-ng/Kconfig
+index 4b5aedccc..d9585ef20 100644
+--- a/drivers/clk/sunxi-ng/Kconfig
++++ b/drivers/clk/sunxi-ng/Kconfig
+@@ -12,6 +12,16 @@ config SUNIV_F1C100S_CCU
  	default ARCH_SUNXI
  	depends on MACH_SUNIV || COMPILE_TEST
  
@@ -27,10 +29,11 @@ diff -ruN a/drivers/clk/sunxi-ng/Kconfig b/drivers/clk/sunxi-ng/Kconfig
  config SUN20I_D1_CCU
  	tristate "Support for the Allwinner D1/R528/T113 CCU"
  	default ARCH_SUNXI
-diff -ruN a/drivers/clk/sunxi-ng/Makefile b/drivers/clk/sunxi-ng/Makefile
---- a/drivers/clk/sunxi-ng/Makefile	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/Makefile	2026-10-06 22:28:21
-@@ -25,6 +25,8 @@
+diff --git a/drivers/clk/sunxi-ng/Makefile b/drivers/clk/sunxi-ng/Makefile
+index 3fd55242c..2a5e68f5b 100644
+--- a/drivers/clk/sunxi-ng/Makefile
++++ b/drivers/clk/sunxi-ng/Makefile
+@@ -25,6 +25,8 @@ sunxi-ccu-y			+= ccu_mp.o
  
  # SoC support
  obj-$(CONFIG_SUNIV_F1C100S_CCU)	+= suniv-f1c100s-ccu.o
@@ -38,8 +41,8 @@ diff -ruN a/drivers/clk/sunxi-ng/Makefile b/drivers/clk/sunxi-ng/Makefile
 +obj-$(CONFIG_SUN8I_V853_R_CCU)	+= sun8i-v853-r-ccu.o
  obj-$(CONFIG_SUN20I_D1_CCU)	+= sun20i-d1-ccu.o
  obj-$(CONFIG_SUN20I_D1_R_CCU)	+= sun20i-d1-r-ccu.o
- obj-$(CONFIG_SUN50I_A64_CCU)	+= sun50i-a64-ccu.o
-@@ -53,6 +55,8 @@
+ obj-$(CONFIG_SUN300I_V821_CCU)	+= sun300i-v821-ccu.o
+@@ -55,6 +57,8 @@ obj-$(CONFIG_SUN9I_A80_CCU)	+= sun9i-a80-de-ccu.o
  obj-$(CONFIG_SUN9I_A80_CCU)	+= sun9i-a80-usb-ccu.o
  
  suniv-f1c100s-ccu-y		+= ccu-suniv-f1c100s.o
@@ -47,10 +50,12 @@ diff -ruN a/drivers/clk/sunxi-ng/Makefile b/drivers/clk/sunxi-ng/Makefile
 +sun8i-v853-r-ccu-y		+= ccu-sun8i-v853-r.o
  sun20i-d1-ccu-y			+= ccu-sun20i-d1.o
  sun20i-d1-r-ccu-y		+= ccu-sun20i-d1-r.o
- sun50i-a64-ccu-y		+= ccu-sun50i-a64.o
-diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c
---- a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c	1969-12-31 19:00:00
-+++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c	2026-10-06 22:28:21
+ sun300i-v821-ccu-y		+= ccu-sun300i-v821.o
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c
+new file mode 100644
+index 000000000..bd60e00cd
+--- /dev/null
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c
 @@ -0,0 +1,120 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
@@ -172,9 +177,11 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.c b/drivers/clk/sunxi-ng/ccu-s
 +MODULE_IMPORT_NS("SUNXI_CCU");
 +MODULE_DESCRIPTION("Support for the Allwinner V853 PRCM CCU");
 +MODULE_LICENSE("GPL");
-diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h
---- a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h	1969-12-31 19:00:00
-+++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h	2026-10-06 22:28:21
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h
+new file mode 100644
+index 000000000..2c6cc7b6f
+--- /dev/null
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h
 @@ -0,0 +1,14 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -192,6 +199,7 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853-r.h b/drivers/clk/sunxi-ng/ccu-s
 +#endif
 diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-v853.c b/drivers/clk/sunxi-ng/ccu-sun8i-v853.c
 new file mode 100644
+index 000000000..06d09133a
 --- /dev/null
 +++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853.c
 @@ -0,0 +1,1296 @@
@@ -1491,9 +1499,11 @@ new file mode 100644
 +MODULE_IMPORT_NS("SUNXI_CCU");
 +MODULE_DESCRIPTION("Support for the Allwinner V853 CCU");
 +MODULE_LICENSE("GPL");
-diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853.h b/drivers/clk/sunxi-ng/ccu-sun8i-v853.h
---- a/drivers/clk/sunxi-ng/ccu-sun8i-v853.h	1969-12-31 19:00:00
-+++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853.h	2026-10-06 22:28:21
+diff --git a/drivers/clk/sunxi-ng/ccu-sun8i-v853.h b/drivers/clk/sunxi-ng/ccu-sun8i-v853.h
+new file mode 100644
+index 000000000..f1b2a4d0b
+--- /dev/null
++++ b/drivers/clk/sunxi-ng/ccu-sun8i-v853.h
 @@ -0,0 +1,14 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -1509,10 +1519,11 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu-sun8i-v853.h b/drivers/clk/sunxi-ng/ccu-sun
 +#define CLK_NUMBER		(CLK_FANOUT2 + 1)
 +
 +#endif
-diff -ruN a/drivers/clk/sunxi-ng/ccu_common.h b/drivers/clk/sunxi-ng/ccu_common.h
---- a/drivers/clk/sunxi-ng/ccu_common.h	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_common.h	2026-10-06 22:28:21
-@@ -28,6 +28,8 @@
+diff --git a/drivers/clk/sunxi-ng/ccu_common.h b/drivers/clk/sunxi-ng/ccu_common.h
+index 0349ce77a..a539bd7ba 100644
+--- a/drivers/clk/sunxi-ng/ccu_common.h
++++ b/drivers/clk/sunxi-ng/ccu_common.h
+@@ -30,6 +30,8 @@
  /* Some clocks need this bit to actually apply register changes */
  #define CCU_SUNXI_UPDATE_BIT		BIT(27)
  
@@ -1521,10 +1532,11 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_common.h b/drivers/clk/sunxi-ng/ccu_common.
  struct device_node;
  
  struct ccu_common {
-diff -ruN a/drivers/clk/sunxi-ng/ccu_gate.c b/drivers/clk/sunxi-ng/ccu_gate.c
---- a/drivers/clk/sunxi-ng/ccu_gate.c	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_gate.c	2026-10-06 22:28:21
-@@ -20,6 +20,8 @@
+diff --git a/drivers/clk/sunxi-ng/ccu_gate.c b/drivers/clk/sunxi-ng/ccu_gate.c
+index 36f6f1714..9b1dc0e14 100644
+--- a/drivers/clk/sunxi-ng/ccu_gate.c
++++ b/drivers/clk/sunxi-ng/ccu_gate.c
+@@ -32,6 +32,8 @@ void ccu_gate_helper_disable(struct ccu_common *common, u32 gate)
  	spin_lock_irqsave(common->lock, flags);
  
  	reg = readl(common->base + common->reg);
@@ -1533,7 +1545,7 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_gate.c b/drivers/clk/sunxi-ng/ccu_gate.c
  	if (common->features & CCU_FEATURE_UPDATE_BIT)
  		reg |= CCU_SUNXI_UPDATE_BIT;
  	writel(reg & ~gate, common->base + common->reg);
-@@ -46,6 +48,8 @@
+@@ -58,6 +60,8 @@ int ccu_gate_helper_enable(struct ccu_common *common, u32 gate)
  	spin_lock_irqsave(common->lock, flags);
  
  	reg = readl(common->base + common->reg);
@@ -1542,10 +1554,11 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_gate.c b/drivers/clk/sunxi-ng/ccu_gate.c
  	if (common->features & CCU_FEATURE_UPDATE_BIT)
  		reg |= CCU_SUNXI_UPDATE_BIT;
  	writel(reg | gate, common->base + common->reg);
-diff -ruN a/drivers/clk/sunxi-ng/ccu_gate.h b/drivers/clk/sunxi-ng/ccu_gate.h
---- a/drivers/clk/sunxi-ng/ccu_gate.h	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_gate.h	2026-10-06 22:28:21
-@@ -68,6 +68,20 @@
+diff --git a/drivers/clk/sunxi-ng/ccu_gate.h b/drivers/clk/sunxi-ng/ccu_gate.h
+index 41d427093..a8840fe65 100644
+--- a/drivers/clk/sunxi-ng/ccu_gate.h
++++ b/drivers/clk/sunxi-ng/ccu_gate.h
+@@ -68,6 +68,20 @@ struct ccu_gate {
  		}							\
  	}
  
@@ -1566,9 +1579,10 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_gate.h b/drivers/clk/sunxi-ng/ccu_gate.h
  #define SUNXI_CCU_GATE_HWS_WITH_PREDIV(_struct, _name, _parent, _reg,	\
  				       _gate, _prediv, _flags)		\
  	struct ccu_gate _struct = {					\
-diff -ruN a/drivers/clk/sunxi-ng/ccu_mux.c b/drivers/clk/sunxi-ng/ccu_mux.c
---- a/drivers/clk/sunxi-ng/ccu_mux.c	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_mux.c	2026-10-06 22:28:21
+diff --git a/drivers/clk/sunxi-ng/ccu_mux.c b/drivers/clk/sunxi-ng/ccu_mux.c
+index 84d87bedd..046006f0c 100644
+--- a/drivers/clk/sunxi-ng/ccu_mux.c
++++ b/drivers/clk/sunxi-ng/ccu_mux.c
 @@ -12,8 +12,6 @@
  #include "ccu_gate.h"
  #include "ccu_mux.h"
@@ -1578,7 +1592,7 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_mux.c b/drivers/clk/sunxi-ng/ccu_mux.c
  static u16 ccu_mux_get_prediv(struct ccu_common *common,
  			      struct ccu_mux_internal *cm,
  			      int parent_index)
-@@ -206,7 +204,7 @@
+@@ -205,7 +203,7 @@ int ccu_mux_helper_set_parent(struct ccu_common *common,
  
  	/* The key field always reads as zero. */
  	if (common->features & CCU_FEATURE_KEY_FIELD)
@@ -1587,9 +1601,10 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_mux.c b/drivers/clk/sunxi-ng/ccu_mux.c
  	if (common->features & CCU_FEATURE_UPDATE_BIT)
  		reg |= CCU_SUNXI_UPDATE_BIT;
  
-diff -ruN a/drivers/clk/sunxi-ng/ccu_reset.c b/drivers/clk/sunxi-ng/ccu_reset.c
---- a/drivers/clk/sunxi-ng/ccu_reset.c	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_reset.c	2026-10-06 22:28:21
+diff --git a/drivers/clk/sunxi-ng/ccu_reset.c b/drivers/clk/sunxi-ng/ccu_reset.c
+index 55bc7c7cd..a9aee35c6 100644
+--- a/drivers/clk/sunxi-ng/ccu_reset.c
++++ b/drivers/clk/sunxi-ng/ccu_reset.c
 @@ -9,6 +9,7 @@
  #include <linux/reset-controller.h>
  
@@ -1598,7 +1613,7 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_reset.c b/drivers/clk/sunxi-ng/ccu_reset.c
  
  static int ccu_reset_assert(struct reset_controller_dev *rcdev,
  			    unsigned long id)
-@@ -21,6 +22,9 @@
+@@ -21,6 +22,9 @@ static int ccu_reset_assert(struct reset_controller_dev *rcdev,
  	spin_lock_irqsave(ccu->lock, flags);
  
  	reg = readl(ccu->base + map->reg);
@@ -1608,7 +1623,7 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_reset.c b/drivers/clk/sunxi-ng/ccu_reset.c
  	writel(reg & ~map->bit, ccu->base + map->reg);
  
  	spin_unlock_irqrestore(ccu->lock, flags);
-@@ -39,6 +43,9 @@
+@@ -39,6 +43,9 @@ static int ccu_reset_deassert(struct reset_controller_dev *rcdev,
  	spin_lock_irqsave(ccu->lock, flags);
  
  	reg = readl(ccu->base + map->reg);
@@ -1618,22 +1633,26 @@ diff -ruN a/drivers/clk/sunxi-ng/ccu_reset.c b/drivers/clk/sunxi-ng/ccu_reset.c
  	writel(reg | map->bit, ccu->base + map->reg);
  
  	spin_unlock_irqrestore(ccu->lock, flags);
-diff -ruN a/drivers/clk/sunxi-ng/ccu_reset.h b/drivers/clk/sunxi-ng/ccu_reset.h
---- a/drivers/clk/sunxi-ng/ccu_reset.h	2026-10-06 22:28:21
-+++ b/drivers/clk/sunxi-ng/ccu_reset.h	2026-10-06 22:28:21
-@@ -12,8 +12,8 @@
+diff --git a/drivers/clk/sunxi-ng/ccu_reset.h b/drivers/clk/sunxi-ng/ccu_reset.h
+index 941276a8e..8da721ac3 100644
+--- a/drivers/clk/sunxi-ng/ccu_reset.h
++++ b/drivers/clk/sunxi-ng/ccu_reset.h
+@@ -12,9 +12,9 @@
  struct ccu_reset_map {
  	u16	reg;
  	u32	bit;
 +	u32	features;
  };
--
  
+-
  struct ccu_reset {
  	void __iomem			*base;
-diff -ruN a/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h b/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h
---- a/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h	1969-12-31 19:00:00
-+++ b/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h	2026-10-06 22:28:21
+ 	const struct ccu_reset_map	*reset_map;
+diff --git a/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h b/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h
+new file mode 100644
+index 000000000..cf56c168e
+--- /dev/null
++++ b/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h
 @@ -0,0 +1,132 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -1767,9 +1786,11 @@ diff -ruN a/include/dt-bindings/clock/allwinner,sun8i-v853-ccu.h b/include/dt-bi
 +#define CLK_FANOUT2		121
 +
 +#endif
-diff -ruN a/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h b/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h
---- a/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h	1969-12-31 19:00:00
-+++ b/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h	2026-10-06 22:28:21
+diff --git a/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h b/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h
+new file mode 100644
+index 000000000..48fe598b7
+--- /dev/null
++++ b/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h
 @@ -0,0 +1,16 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -1787,9 +1808,11 @@ diff -ruN a/include/dt-bindings/clock/allwinner,sun8i-v853-r-ccu.h b/include/dt-
 +#define CLK_BUS_R_CPUCFG	5
 +
 +#endif
-diff -ruN a/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h b/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h
---- a/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h	1969-12-31 19:00:00
-+++ b/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h	2026-10-06 22:28:21
+diff --git a/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h b/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h
+new file mode 100644
+index 000000000..e25811751
+--- /dev/null
++++ b/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h
 @@ -0,0 +1,60 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -1851,9 +1874,11 @@ diff -ruN a/include/dt-bindings/reset/allwinner,sun8i-v853-ccu.h b/include/dt-bi
 +#define RST_RISCV_CFG		49
 +
 +#endif
-diff -ruN a/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h b/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h
---- a/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h	1969-12-31 19:00:00
-+++ b/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h	2026-10-06 22:28:21
+diff --git a/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h b/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h
+new file mode 100644
+index 000000000..57629d635
+--- /dev/null
++++ b/include/dt-bindings/reset/allwinner,sun8i-v853-r-ccu.h
 @@ -0,0 +1,14 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*

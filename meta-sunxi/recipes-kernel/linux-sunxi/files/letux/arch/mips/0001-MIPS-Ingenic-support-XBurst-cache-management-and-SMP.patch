@@ -10,10 +10,10 @@ external write buffer after DMA writeback/invalidate and XBurst receive
 invalidation so subsequent device accesses see completed cache operations.
 
 diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
-index 1f8bdfd7e9a63a13c594b7905cd7d5cb9b9a753b..d3fe2e9164d31ea941a30510765f604f808c8d15 100644
+index d7c67cebe..8acf3c205 100644
 --- a/arch/mips/Kconfig
 +++ b/arch/mips/Kconfig
-@@ -2196,7 +2196,7 @@ config CPU_R4K_FPU
+@@ -2195,7 +2195,7 @@ config CPU_R4K_FPU
  
  config CPU_R4K_CACHE_TLB
  	bool
@@ -23,7 +23,7 @@ index 1f8bdfd7e9a63a13c594b7905cd7d5cb9b9a753b..d3fe2e9164d31ea941a30510765f604f
  config MIPS_MT_SMP
  	bool "MIPS MT SMP support (1 TC on each available VPE)"
 diff --git a/arch/mips/include/asm/bootinfo.h b/arch/mips/include/asm/bootinfo.h
-index 2128ba9033911794029e420f8c412bd0885cb827..fd79c1a3b807e4f29eb8f204c0debe5cebefb0bf 100644
+index 2128ba903..fd79c1a3b 100644
 --- a/arch/mips/include/asm/bootinfo.h
 +++ b/arch/mips/include/asm/bootinfo.h
 @@ -81,6 +81,8 @@ enum ingenic_machine_type {
@@ -36,7 +36,7 @@ index 2128ba9033911794029e420f8c412bd0885cb827..fd79c1a3b807e4f29eb8f204c0debe5c
  	MACH_INGENIC_X2000,
  	MACH_INGENIC_X2000E,
 diff --git a/arch/mips/include/asm/cache.h b/arch/mips/include/asm/cache.h
-index 8b08db3fb17aae4f0987092414f9b8ffe59fd8df..1614c7ac537e3a6e554c9c6a4dbc05edd1a17ff3 100644
+index 8b08db3fb..1614c7ac5 100644
 --- a/arch/mips/include/asm/cache.h
 +++ b/arch/mips/include/asm/cache.h
 @@ -22,6 +22,7 @@ extern unsigned long r3k_cache_size(unsigned long);
@@ -48,7 +48,7 @@ index 8b08db3fb17aae4f0987092414f9b8ffe59fd8df..1614c7ac537e3a6e554c9c6a4dbc05ed
  
  #endif /* _ASM_CACHE_H */
 diff --git a/arch/mips/include/asm/cpu-features.h b/arch/mips/include/asm/cpu-features.h
-index 3f11e5218e6c65759cc5442e87c514e5139e4d01..3162f4aff27a360b1fb50ad5ca18ad786fe502fb 100644
+index 3f11e5218..3162f4aff 100644
 --- a/arch/mips/include/asm/cpu-features.h
 +++ b/arch/mips/include/asm/cpu-features.h
 @@ -140,6 +140,9 @@
@@ -62,7 +62,7 @@ index 3f11e5218e6c65759cc5442e87c514e5139e4d01..3162f4aff27a360b1fb50ad5ca18ad78
  #ifndef cpu_has_fpu
  # ifdef CONFIG_MIPS_FP_SUPPORT
 diff --git a/arch/mips/include/asm/cpu-type.h b/arch/mips/include/asm/cpu-type.h
-index fd37a44a2f19932d8a6fa4a49f16d14b7efac1c0..25a181fd0eb7aaa30e77b6e3338eb54419498a44 100644
+index fd37a44a2..25a181fd0 100644
 --- a/arch/mips/include/asm/cpu-type.h
 +++ b/arch/mips/include/asm/cpu-type.h
 @@ -56,6 +56,7 @@ static inline int __pure __get_cpu_type(const int cpu_type)
@@ -74,7 +74,7 @@ index fd37a44a2f19932d8a6fa4a49f16d14b7efac1c0..25a181fd0eb7aaa30e77b6e3338eb544
  
  #if defined(CONFIG_SYS_HAS_CPU_MIPS32_R2) || \
 diff --git a/arch/mips/include/asm/cpu.h b/arch/mips/include/asm/cpu.h
-index 0fd9f9bbd21f1d69077c3605908d51bf8a017eca..9e27a13bd9226602f80f0a3c7ef56b1f671c7316 100644
+index 0fd9f9bbd..9e27a13bd 100644
 --- a/arch/mips/include/asm/cpu.h
 +++ b/arch/mips/include/asm/cpu.h
 @@ -47,7 +47,7 @@
@@ -112,7 +112,7 @@ index 0fd9f9bbd21f1d69077c3605908d51bf8a017eca..9e27a13bd9226602f80f0a3c7ef56b1f
  
  	/*
 diff --git a/arch/mips/include/asm/hazards.h b/arch/mips/include/asm/hazards.h
-index a084b3b3bc81097d547b31a3343ff57cf71a541c..1c9264e05c6c48497f563620987c525e0e813ad2 100644
+index a084b3b3b..1c9264e05 100644
 --- a/arch/mips/include/asm/hazards.h
 +++ b/arch/mips/include/asm/hazards.h
 @@ -24,7 +24,8 @@
@@ -136,7 +136,7 @@ index a084b3b3bc81097d547b31a3343ff57cf71a541c..1c9264e05c6c48497f563620987c525e
  /*
   * R10000 rocks - all hazards handled in hardware, so this becomes a nobrainer.
 diff --git a/arch/mips/include/asm/mach-ingenic/cpu-feature-overrides.h b/arch/mips/include/asm/mach-ingenic/cpu-feature-overrides.h
-index 7ace50127f5aa0b7105453f17a33c06ca369536f..0c3d763c714c1d90aa7b0ac2c56322219609f4cb 100644
+index 7ace50127..0c3d763c7 100644
 --- a/arch/mips/include/asm/mach-ingenic/cpu-feature-overrides.h
 +++ b/arch/mips/include/asm/mach-ingenic/cpu-feature-overrides.h
 @@ -10,7 +10,9 @@
@@ -169,7 +169,7 @@ index 7ace50127f5aa0b7105453f17a33c06ca369536f..0c3d763c714c1d90aa7b0ac2c5632221
  #define cpu_has_64bit_zero_reg 0
 diff --git a/arch/mips/include/asm/mach-ingenic/smp.h b/arch/mips/include/asm/mach-ingenic/smp.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d76cec3f11b0af39be0b8234e260c441cc2bdd04
+index 000000000..d76cec3f1
 --- /dev/null
 +++ b/arch/mips/include/asm/mach-ingenic/smp.h
 @@ -0,0 +1,318 @@
@@ -492,7 +492,7 @@ index 0000000000000000000000000000000000000000..d76cec3f11b0af39be0b8234e260c441
 +
 +#endif /* __MIPS_ASM_MACH_INGENIC_SMP_H__ */
 diff --git a/arch/mips/include/asm/mipsregs.h b/arch/mips/include/asm/mipsregs.h
-index 12a095dbf9e2a9c0e5315cb7203fbc0318b27efe..17b6083118caee2b38bc80c566d1943cf66163f9 100644
+index 12a095dbf..17b608311 100644
 --- a/arch/mips/include/asm/mipsregs.h
 +++ b/arch/mips/include/asm/mipsregs.h
 @@ -868,10 +868,14 @@
@@ -526,7 +526,7 @@ index 12a095dbf9e2a9c0e5315cb7203fbc0318b27efe..17b6083118caee2b38bc80c566d1943c
  /*
   * Macros to access the guest system control coprocessor
 diff --git a/arch/mips/include/asm/stackframe.h b/arch/mips/include/asm/stackframe.h
-index a13431379073f29ae327935386b7590b61594335..cc795fb187609d715880f8d67c88a619d14d29a8 100644
+index a13431379..cc795fb18 100644
 --- a/arch/mips/include/asm/stackframe.h
 +++ b/arch/mips/include/asm/stackframe.h
 @@ -427,7 +427,7 @@
@@ -540,7 +540,7 @@ index a13431379073f29ae327935386b7590b61594335..cc795fb187609d715880f8d67c88a619
  		.set	push
 diff --git a/arch/mips/ingenic/Makefile b/arch/mips/ingenic/Makefile
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f90eeed9c533c94337a266de9314abaa65fda25
+index 000000000..4f90eeed9
 --- /dev/null
 +++ b/arch/mips/ingenic/Makefile
 @@ -0,0 +1,11 @@
@@ -557,7 +557,7 @@ index 0000000000000000000000000000000000000000..4f90eeed9c533c94337a266de9314aba
 +obj-$(CONFIG_SMP) += smp-entry.o
 diff --git a/arch/mips/ingenic/Platform b/arch/mips/ingenic/Platform
 new file mode 100644
-index 0000000000000000000000000000000000000000..1334e8c143ce03d90691d90dc09bf139ba623047
+index 000000000..1334e8c14
 --- /dev/null
 +++ b/arch/mips/ingenic/Platform
 @@ -0,0 +1,2 @@
@@ -565,7 +565,7 @@ index 0000000000000000000000000000000000000000..1334e8c143ce03d90691d90dc09bf139
 +load-$(CONFIG_MACH_X2000)	:= 0xffffffff80010000
 diff --git a/arch/mips/ingenic/smp-entry.S b/arch/mips/ingenic/smp-entry.S
 new file mode 100644
-index 0000000000000000000000000000000000000000..7719f548a52add08e33a7e84f03acfadc8fbb43f
+index 000000000..7719f548a
 --- /dev/null
 +++ b/arch/mips/ingenic/smp-entry.S
 @@ -0,0 +1,64 @@
@@ -635,7 +635,7 @@ index 0000000000000000000000000000000000000000..7719f548a52add08e33a7e84f03acfad
 +	END(ingenic_secondary_cpu_entry)
 diff --git a/arch/mips/ingenic/smp.c b/arch/mips/ingenic/smp.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c28f2a1150a33d5c9bfdf201bf0eb99c143c9fc
+index 000000000..1c28f2a11
 --- /dev/null
 +++ b/arch/mips/ingenic/smp.c
 @@ -0,0 +1,748 @@
@@ -1388,7 +1388,7 @@ index 0000000000000000000000000000000000000000..1c28f2a1150a33d5c9bfdf201bf0eb99
 +	}
 +}
 diff --git a/arch/mips/kernel/cpu-probe.c b/arch/mips/kernel/cpu-probe.c
-index 489612ed9d498719ec0515ebc59d655d129d5c4b..bf4f8df90a0f50e98168ff8d01df3e21bc0c6b81 100644
+index 489612ed9..bf4f8df90 100644
 --- a/arch/mips/kernel/cpu-probe.c
 +++ b/arch/mips/kernel/cpu-probe.c
 @@ -569,7 +569,8 @@ static inline unsigned int decode_config4(struct cpuinfo_mips *c)
@@ -1461,7 +1461,7 @@ index 489612ed9d498719ec0515ebc59d655d129d5c4b..bf4f8df90a0f50e98168ff8d01df3e21
  		panic("Unknown Ingenic Processor ID!");
  		break;
 diff --git a/arch/mips/kernel/idle.c b/arch/mips/kernel/idle.c
-index 80e8a04a642e05a69c13b88c66b82d23c369055e..92e6104edb1231dba50a6b85e18c850c4cdae9f9 100644
+index 80e8a04a6..92e6104ed 100644
 --- a/arch/mips/kernel/idle.c
 +++ b/arch/mips/kernel/idle.c
 @@ -18,6 +18,7 @@
@@ -1498,7 +1498,7 @@ index 80e8a04a642e05a69c13b88c66b82d23c369055e..92e6104edb1231dba50a6b85e18c850c
  		cpu_wait = r4k_wait_irqoff;
  		break;
 diff --git a/arch/mips/kernel/traps.c b/arch/mips/kernel/traps.c
-index 8ec1e185b35ce007966b0d27163231654eca3f0b..7ab927103e7c77f02aa4430e98dd5811c2867dc4 100644
+index 8ec1e185b..7ab927103 100644
 --- a/arch/mips/kernel/traps.c
 +++ b/arch/mips/kernel/traps.c
 @@ -509,6 +509,12 @@ asmlinkage void do_be(struct pt_regs *regs)
@@ -1654,7 +1654,7 @@ index 8ec1e185b35ce007966b0d27163231654eca3f0b..7ab927103e7c77f02aa4430e98dd5811
  			status = simulate_rdhwr_normal(regs, opcode);
  
 diff --git a/arch/mips/mm/Makefile b/arch/mips/mm/Makefile
-index 304692391519d305636338e3dbcc980f8d4e665b..147baf047fd6b3ec77c422ca58df59d647a086e1 100644
+index 304692391..147baf047 100644
 --- a/arch/mips/mm/Makefile
 +++ b/arch/mips/mm/Makefile
 @@ -37,6 +37,7 @@ obj-$(CONFIG_CPU_R4K_CACHE_TLB) += c-r4k.o cex-gen.o tlb-r4k.o
@@ -1667,7 +1667,7 @@ index 304692391519d305636338e3dbcc980f8d4e665b..147baf047fd6b3ec77c422ca58df59d6
  obj-$(CONFIG_R5000_CPU_SCACHE)	+= sc-r5k.o
 diff --git a/arch/mips/mm/c-ingenic.c b/arch/mips/mm/c-ingenic.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..96b66c8d912d37a4ca6fa34c3bcaa00b1ed84fad
+index 000000000..96b66c8d9
 --- /dev/null
 +++ b/arch/mips/mm/c-ingenic.c
 @@ -0,0 +1,506 @@
@@ -2178,7 +2178,7 @@ index 0000000000000000000000000000000000000000..96b66c8d912d37a4ca6fa34c3bcaa00b
 +}
 +arch_initcall(ingenic_cache_init_pm);
 diff --git a/arch/mips/mm/cache.c b/arch/mips/mm/cache.c
-index ad9b0430a28e2d4845697395a608e2aea61e05a3..83f078d374a6b09aa5b937cf4af232691970f7d9 100644
+index ad9b0430a..83f078d37 100644
 --- a/arch/mips/mm/cache.c
 +++ b/arch/mips/mm/cache.c
 @@ -207,12 +207,22 @@ void cpu_cache_init(void)
@@ -2206,7 +2206,7 @@ index ad9b0430a28e2d4845697395a608e2aea61e05a3..83f078d374a6b09aa5b937cf4af23269
  	setup_protection_map();
  }
 diff --git a/arch/mips/mm/sc-mips.c b/arch/mips/mm/sc-mips.c
-index 06ec304ad4d16e07d4b8c635b30c5ead4873df3a..7e57f52c4b6b5304c746e6a8d9b31ba4036a0f03 100644
+index 06ec304ad..7e57f52c4 100644
 --- a/arch/mips/mm/sc-mips.c
 +++ b/arch/mips/mm/sc-mips.c
 @@ -221,29 +221,6 @@ static inline int mips_sc_probe(void)
@@ -2240,7 +2240,7 @@ index 06ec304ad4d16e07d4b8c635b30c5ead4873df3a..7e57f52c4b6b5304c746e6a8d9b31ba4
  	c->scache.waybit = __ffs(c->scache.waysize);
  
 diff --git a/arch/mips/mm/tlb-r4k.c b/arch/mips/mm/tlb-r4k.c
-index 24fe85fa169d1640ce7a10c4c43f93562e7c96b9..6b5380e05a7ff8b789134913e8c4aea3b90cd3ea 100644
+index 78bafa317..33caafdb4 100644
 --- a/arch/mips/mm/tlb-r4k.c
 +++ b/arch/mips/mm/tlb-r4k.c
 @@ -59,7 +59,7 @@ void local_flush_tlb_all(void)
@@ -2340,9 +2340,9 @@ index 24fe85fa169d1640ce7a10c4c43f93562e7c96b9..6b5380e05a7ff8b789134913e8c4aea3
  	local_irq_restore(flags);
  }
  
-@@ -381,7 +396,9 @@ void __update_tlb(struct vm_area_struct * vma, unsigned long address, pte_t pte)
- 	}
- 	tlbw_use_hazard();
+@@ -394,7 +409,9 @@ void __update_tlb(struct vm_area_struct * vma, unsigned long address, pte_t pte)
+ out:
+ #endif
  	htw_start();
 +#if defined(CONFIG_MACH_LOONGSON2EF) || defined(CONFIG_MACH_LOONGSON64)
  	flush_micro_tlb_vm(vma);
@@ -2351,7 +2351,7 @@ index 24fe85fa169d1640ce7a10c4c43f93562e7c96b9..6b5380e05a7ff8b789134913e8c4aea3
  	if (ptemap)
  		pte_unmap(ptemap);
 diff --git a/arch/mips/mm/tlbex.c b/arch/mips/mm/tlbex.c
-index 69ea54bdc0c36182ddb0c8e289a7e2ee573182c6..d9b90fc6186da9acf9884c1195ec72c0b753c58a 100644
+index 69ea54bdc..d9b90fc61 100644
 --- a/arch/mips/mm/tlbex.c
 +++ b/arch/mips/mm/tlbex.c
 @@ -568,6 +568,7 @@ void build_tlb_write_entry(u32 **p, struct uasm_label **l,

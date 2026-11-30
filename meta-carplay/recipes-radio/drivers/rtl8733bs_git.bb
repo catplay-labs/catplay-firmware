@@ -8,6 +8,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/rtl8733bs:"
 
 SRC_URI = "git://github.com/smp79/rtl8733BS_WiFi_linux_v5.15.17-113.git;branch=ce;protocol=https \
            file://0001-linux-7.0-compatibility.patch \
+           file://0002-linux-7.3-cfg80211.patch \
 "
 
 REALTEK_MODULE ?= "8733bs"

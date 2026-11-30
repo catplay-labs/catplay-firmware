@@ -123,10 +123,10 @@ do_install_v853_dtsi() {
 addtask install_v853_dtsi after do_kernel_checkout before do_patch
 
 # PV is defined in kernel-c2a-base and uses LINUX_VERSION.
-LINUX_VERSION = "7.2.15"
+LINUX_VERSION = "7.3.6"
 
-KBRANCH = "linux-7.2.y"
-SRCREV = "497791a0a96b866d90add64041c47acdff49cae6"
+KBRANCH = "linux-7.3.y"
+SRCREV = "1a0388846138eda9f6eb4258ff227a223afc2f52"
 
 # The Yocto kconfiglib shipped with this layer stack may not understand newer
 # Kconfig syntax used by current mainline kernels.
@@ -159,3 +159,43 @@ SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"
 
 # Keep Anyka patches last for every machine.
 require linux-sunxi-anyka.inc
+
+# scc stages copies in the kernel patch queue. Give git am a mail author for
+# plain patches so that kern-tools can apply them directly.
+python sunxi_add_patch_mail_headers() {
+    import re
+    from pathlib import Path
+
+    meta_dir = Path(d.getVar("S")) / ".kernel-meta"
+    queue = meta_dir / "patch.queue"
+    if not queue.is_file():
+        return
+
+    count = 0
+    for entry in queue.read_text().splitlines():
+        if not entry.startswith("patches/"):
+            continue
+        patch = meta_dir / entry
+        body = patch.read_bytes()
+        if re.search(br"(?m)^From: .+<[^>]+>", body):
+            continue
+
+        envelope = b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
+        if body.startswith(b"From "):
+            first_line, body = body.split(b"\n", 1)
+            envelope = first_line + b"\n"
+
+        header = b"From: example <example@example.com>\n"
+        has_headers = re.match(br"(?i)(Date|Subject|MIME-Version|Content-Type): ", body)
+        # git am derives the commit date from the author date in reproducible builds.
+        if not has_headers or not re.search(br"(?im)^Date: ", body.split(b"\n\n", 1)[0]):
+            header += b"Date: Mon, 17 Sep 2001 00:00:00 +0000\n"
+        if not has_headers:
+            header += b"\n"
+
+        patch.write_bytes(envelope + header + body)
+        count += 1
+
+    bb.note("Added git mail headers to %d queued patches" % count)
+}
+do_patch[prefuncs] += "sunxi_add_patch_mail_headers"

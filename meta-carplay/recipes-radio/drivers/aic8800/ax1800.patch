@@ -90,7 +90,7 @@ diff --git a/aic8800_bsp/aicsdio.c b/aic8800_bsp/aicsdio.c
 diff --git a/aic8800_bsp/aic_bsp_driver.c b/aic8800_bsp/aic_bsp_driver.c
 --- a/aic8800_bsp/aic_bsp_driver.c
 +++ b/aic8800_bsp/aic_bsp_driver.c
-@@ -16,6 +16,12 @@
+@@ -16,6 +16,13 @@
  #include <linux/delay.h>
  #include <linux/vmalloc.h>
  #include <linux/firmware.h>
@@ -98,6 +98,7 @@ diff --git a/aic8800_bsp/aic_bsp_driver.c b/aic8800_bsp/aic_bsp_driver.c
 +#include <linux/mmc/card.h>
 +#include <linux/mmc/host.h>
 +#include <linux/gpio.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/of.h>
 +#include <linux/pinctrl/pinconf-generic.h>
  

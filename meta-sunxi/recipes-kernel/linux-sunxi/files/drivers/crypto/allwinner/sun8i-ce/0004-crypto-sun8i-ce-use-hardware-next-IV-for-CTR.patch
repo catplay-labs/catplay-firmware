@@ -8,22 +8,11 @@ and copy the returned counter back to the skcipher IV. Also do not register CTR 
 variants whose op_mode table does not advertise it.
 
 ---
---- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h
-+++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h
-@@ -324,8 +324,10 @@
- 	int nr_sgs;
- 	int nr_sgd;
- 	dma_addr_t addr_iv;
-+	dma_addr_t addr_ctr;
- 	dma_addr_t addr_key;
- 	u8 bounce_iv[AES_BLOCK_SIZE] __aligned(sizeof(u32));
- 	u8 backup_iv[AES_BLOCK_SIZE];
-+	u8 bounce_ctr[CRYPTO_MINALIGN] __aligned(CRYPTO_MINALIGN);
- 	struct skcipher_request fallback_req;   // keep at the end
- };
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
+index 974142ae2..9ef6c2aec 100644
 --- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
 +++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-cipher.c
-@@ -168,6 +168,8 @@
+@@ -156,6 +156,8 @@ static void sun8i_ce_cipher_convert_ce23(struct ce_task *src,
  	sun8i_ce_store_addr40(dst->t_key, rctx->addr_key);
  	if (rctx->addr_iv)
  		sun8i_ce_store_addr40(dst->t_iv, rctx->addr_iv);
@@ -32,7 +21,7 @@ variants whose op_mode table does not advertise it.
  
  	for_each_sg(areq->src, sg, nr_sgs, i) {
  		sun8i_ce_store_addr40(dst->sg[i].source_addr,
-@@ -224,6 +226,8 @@
+@@ -212,6 +214,8 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  		cet->t_dlen = cpu_to_le32(areq->cryptlen / 4);
  
  	sym = ce->variant->op_mode[algt->ce_blockmode];
@@ -41,7 +30,7 @@ variants whose op_mode table does not advertise it.
  	len = op->keylen;
  	switch (len) {
  	case 128 / 8:
-@@ -249,6 +253,7 @@
+@@ -237,6 +241,7 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  	cet->t_key = desc_addr_val_le32(ce, rctx->addr_key);
  
  	ivsize = crypto_skcipher_ivsize(tfm);
@@ -49,7 +38,7 @@ variants whose op_mode table does not advertise it.
  	if (areq->iv && ivsize > 0) {
  		if ((rctx->op_dir & CE_DECRYPTION) &&
  		    algt->ce_blockmode != CE_ID_OP_CTR) {
-@@ -265,6 +270,18 @@
+@@ -253,6 +258,18 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  			goto theend_iv;
  		}
  		cet->t_iv = desc_addr_val_le32(ce, rctx->addr_iv);
@@ -68,7 +57,7 @@ variants whose op_mode table does not advertise it.
  	}
  
  	if (areq->src == areq->dst) {
-@@ -348,12 +365,16 @@
+@@ -336,9 +353,13 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
  		if (!dma_mapping_error(ce->dev, rctx->addr_iv))
  			dma_unmap_single(ce->dev, rctx->addr_iv, ivsize,
  					 DMA_TO_DEVICE);
@@ -84,10 +73,7 @@ variants whose op_mode table does not advertise it.
  			memcpy(areq->iv, rctx->backup_iv, ivsize);
  			memzero_explicit(rctx->backup_iv, ivsize);
  		} else {
- 			scatterwalk_map_and_copy(areq->iv, areq->dst, offset,
- 							 ivsize, 0);
- 		}
-@@ -399,9 +420,15 @@
+@@ -382,11 +403,17 @@ static void sun8i_ce_cipher_unprepare(struct skcipher_request *areq,
  		if (rctx->addr_iv)
  			dma_unmap_single(ce->dev, rctx->addr_iv, ivsize,
  					 DMA_TO_DEVICE);
@@ -105,9 +91,13 @@ variants whose op_mode table does not advertise it.
  		} else {
 +			offset = areq->cryptlen - ivsize;
  			scatterwalk_map_and_copy(areq->iv, areq->dst, offset,
+ 						 ivsize, 0);
+ 		}
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
+index 44d038858..b306e1482 100644
 --- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
 +++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce-core.c
-@@ -950,7 +950,8 @@
+@@ -886,7 +886,8 @@ static int sun8i_ce_register_algs(struct sun8i_ce_dev *ce)
  			}
  			id = ce_algs[i].ce_blockmode;
  			ce_method = ce->variant->op_mode[id];
@@ -117,3 +107,19 @@ variants whose op_mode table does not advertise it.
  				dev_dbg(ce->dev, "DEBUG: Blockmode of %s not supported\n",
  					ce_algs[i].alg.skcipher.base.base.cra_name);
  				ce_algs[i].ce = NULL;
+diff --git a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h
+index 72714c9ed..187429bae 100644
+--- a/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h
++++ b/drivers/crypto/allwinner/sun8i-ce/sun8i-ce.h
+@@ -311,9 +311,11 @@ struct sun8i_cipher_req_ctx {
+ 	int nr_sgs;
+ 	int nr_sgd;
+ 	dma_addr_t addr_iv;
++	dma_addr_t addr_ctr;
+ 	dma_addr_t addr_key;
+ 	u8 bounce_iv[AES_BLOCK_SIZE] __aligned(sizeof(u32));
+ 	u8 backup_iv[AES_BLOCK_SIZE];
++	u8 bounce_ctr[CRYPTO_MINALIGN] __aligned(CRYPTO_MINALIGN);
+ 	struct skcipher_request fallback_req;   // keep at the end
+ };
+ 

@@ -1,0 +1,330 @@
+Subject: [PATCH] bcmdhd: complete Linux 7.3 support for CoreELEC
+
+Adapt the CoreELEC SDIO build to current headers, timers and cfg80211
+callbacks. Keep firmware packet IDs separate from the 64-bit cfg80211
+management TX cookie. Build on kernels without RTC_LIB or PM_SLEEP by
+using the generic timestamp helper and gating the SDIO sleep callbacks.
+
+Upstream-Status: Inappropriate [CoreELEC driver compatibility]
+
+diff --git a/Makefile b/Makefile
+index 9f5f8a6..f687555 100755
+--- a/Makefile
++++ b/Makefile
+@@ -184,7 +184,9 @@ DHDCFLAGS += -DBCMSDIO -DMMC_SDIO_ABORT -DUSE_SDIOFIFO_IOVAR -DBCMLXSDMMC \
+ 	-DBCMSDIO_RXLIM_POST -DBCMSDIO_TXSEQ_SYNC -DCONSOLE_DPC               \
+ 	-DBCMSDIO_INTSTATUS_WAR
+ DHDCFLAGS += -DMMC_HW_RESET -DMMC_SW_RESET #-DBUS_POWER_RESTORE
++ifdef CONFIG_PM_SLEEP
+ DHDCFLAGS += -DDEVICE_PM_CALLBACK
++endif
+ ifeq ($(CONFIG_BCMDHD_OOB),y)
+ 	DHDCFLAGS += -DOOB_INTR_ONLY -DCUSTOMER_OOB -DHW_OOB
+ ifeq ($(CONFIG_BCMDHD_DISABLE_WOWLAN),y)
+diff --git a/dhd_dbg_ring.c b/dhd_dbg_ring.c
+index a7961a4..6d14ea3 100755
+--- a/dhd_dbg_ring.c
++++ b/dhd_dbg_ring.c
+@@ -270,7 +270,7 @@ dhd_dbg_ring_push(dhd_dbg_ring_t *ring, dhd_dbg_ring_entry_t *hdr, void *data)
+ 	 * If an interrupt arise after holding ring lock, It could try the same lock.
+ 	 * This is to use the ring lock as spin_lock_bh instead of spin_lock_irqsave.
+ 	 */
+-	if (in_irq()) {
++	if (in_hardirq()) {
+ 		return BCME_BUSY;
+ 	}
+ #endif /* defined(__linux__) */
+diff --git a/dhd_linux.c b/dhd_linux.c
+index eb45599..c2e7e91 100755
+--- a/dhd_linux.c
++++ b/dhd_linux.c
+@@ -21598,15 +21598,15 @@ dhd_dbg_get_system_timestamp(void)
+ 	static char timebuf[DEBUG_DUMP_TIME_BUF_LEN];
+ 	struct osl_timespec tv;
+ 	unsigned long local_time;
+-	struct rtc_time tm;
++	struct tm tm;
+ 
+ 	memset_s(timebuf, DEBUG_DUMP_TIME_BUF_LEN, 0, DEBUG_DUMP_TIME_BUF_LEN);
+ 	osl_do_gettimeofday(&tv);
+ 	local_time = (u32)(tv.tv_sec - (sys_tz.tz_minuteswest * 60));
+-	rtc_time_to_tm(local_time, &tm);
++	dhd_time_to_tm(local_time, &tm);
+ 	snprintf(timebuf, DEBUG_DUMP_TIME_BUF_LEN,
+ 			"%02d-%02d-%02d/%02d:%02d:%02d.%04lu",
+-			tm.tm_year - 100, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
++			(int)(tm.tm_year - 100), tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
+ 			tm.tm_sec, tv.tv_usec);
+ 	return timebuf;
+ }
+diff --git a/dhd_linux_platdev.c b/dhd_linux_platdev.c
+index 9355aa7..4d132cd 100755
+--- a/dhd_linux_platdev.c
++++ b/dhd_linux_platdev.c
+@@ -62,7 +62,7 @@
+ #endif /* CONFIG_WIFI_CONTROL_FUNC */
+ #ifdef CONFIG_DTS
+ #include<linux/regulator/consumer.h>
+-#include<linux/of_gpio.h>
++#include <linux/of.h>
+ #endif /* CONFIG_DTS */
+ 
+ #if defined(CUSTOMER_HW) || defined(BCMDHD_PLATDEV)
+diff --git a/dhd_log_dump.c b/dhd_log_dump.c
+index 6a4ceaf..d52c869 100755
+--- a/dhd_log_dump.c
++++ b/dhd_log_dump.c
+@@ -2423,15 +2423,15 @@ get_debug_dump_time(char *str)
+ {
+ 	struct osl_timespec curtime;
+ 	unsigned long long local_time;
+-	struct rtc_time tm;
++	struct tm tm;
+ 
+ 	if (!strlen(str)) {
+ 		osl_do_gettimeofday(&curtime);
+ 		local_time = (u64)(curtime.tv_sec -
+ 				(sys_tz.tz_minuteswest * DHD_LOG_DUMP_TS_MULTIPLIER_VALUE));
+-		rtc_time_to_tm(local_time, &tm);
++		dhd_time_to_tm(local_time, &tm);
+ 		snprintf(str, DEBUG_DUMP_TIME_BUF_LEN, DHD_LOG_DUMP_TS_FMT_YYMMDDHHMMSSMSMS,
+-				tm.tm_year - 100, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
++				(int)(tm.tm_year - 100), tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
+ 				tm.tm_sec, curtime.tv_nsec/NSEC_PER_MSEC);
+ 	}
+ }
+diff --git a/dhd_statlog.c b/dhd_statlog.c
+index ea28373..d251a66 100755
+--- a/dhd_statlog.c
++++ b/dhd_statlog.c
+@@ -700,7 +700,7 @@ static void
+ dhd_statlog_convert_time(stat_elem_t *elem, uint8 *buf, uint32 buflen)
+ {
+ #if defined(LINUX) || defined(linux)
+-	struct rtc_time tm;
++	struct tm tm;
+ 	uint64 ts_sec, rem_usec;
+ 
+ 	if (!buf) {
+@@ -712,9 +712,9 @@ dhd_statlog_convert_time(stat_elem_t *elem, uint8 *buf, uint32 buflen)
+ 	ts_sec = elem->ts_tz;
+ 	rem_usec = DIV_AND_MOD_U64_BY_U32(ts_sec, USEC_PER_SEC);
+ 
+-	rtc_time_to_tm(ts_sec, &tm);
++	dhd_time_to_tm(ts_sec, &tm);
+ 	snprintf(buf, buflen, DHD_STATLOG_TZFMT_YYMMDDHHMMSSMS,
+-		tm.tm_year - 100, tm.tm_mon + 1, tm.tm_mday,
++		(int)(tm.tm_year - 100), tm.tm_mon + 1, tm.tm_mday,
+ 		tm.tm_hour, tm.tm_min, tm.tm_sec,
+ 		(uint32)(rem_usec / USEC_PER_MSEC));
+ #endif /* LINUX || linux */
+diff --git a/include/linuxver.h b/include/linuxver.h
+index 2b56e92..1475910 100755
+--- a/include/linuxver.h
++++ b/include/linuxver.h
+@@ -257,9 +257,6 @@ typedef irqreturn_t(*FN_ISR) (int irq, void *dev_id, struct pt_regs *ptregs);
+ #include <uapi/linux/sched/types.h>
+ #endif /* LINUX_VERS >= 4.11.0 */
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+-#include <net/lib80211.h>
+-#endif
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29)
+ #include <linux/ieee80211.h>
+ #else
+@@ -461,19 +458,24 @@ extern void timer_cb_compat(struct timer_list *tl);
+ #define timer_set_private(timer_compat, priv) (timer_compat)->arg = priv
+ #define timer_expires(timer_compat) (timer_compat)->timer.expires
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
++#define del_timer(t) timer_delete(&((t)->timer))
++#define del_timer_sync(t) timer_delete_sync(&((t)->timer))
++#else
+ #define del_timer(t) del_timer(&((t)->timer))
+ #ifndef del_timer_sync
+ #define del_timer_sync(t) del_timer_sync(&((t)->timer))
+ #endif
++#endif
+ #define timer_pending(t) timer_pending(&((t)->timer))
+ #define add_timer(t) add_timer(&((t)->timer))
+ #define mod_timer(t, j) mod_timer(&((t)->timer), j)
+ #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0) */
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0)
+-#define rtc_time_to_tm(a, b) rtc_time64_to_tm(a, b)
++#define dhd_time_to_tm(seconds, result) time64_to_tm(seconds, 0, result)
+ #else
+-#define rtc_time_to_tm(a, b) rtc_time_to_tm(a, b)
++#define dhd_time_to_tm(seconds, result) time_to_tm(seconds, 0, result)
+ #endif /* LINUX_VER >= 3.19.0 */
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+@@ -1041,9 +1043,11 @@ static inline struct inode *file_inode(const struct file *f)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+ // New google android GKI not allow kernel_write/kernel_read, and use
+ // below for temporary overcome, and waiting for get rid of that for future
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+-#endif // LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
++#endif
+ #define vfs_write(fp, buf, len, pos) kernel_write(fp, buf, len, pos)
+ #define vfs_read(fp, buf, len, pos) kernel_read(fp, buf, len, pos)
+ int kernel_read_compat(struct file *file, loff_t offset, char *addr, unsigned long count);
+diff --git a/linux_osl.c b/linux_osl.c
+index 4f67a4c..5bb1f68 100755
+--- a/linux_osl.c
++++ b/linux_osl.c
+@@ -1634,11 +1634,11 @@ osl_get_rtctime(void)
+ {
+ 	static char timebuf[RTC_TIME_BUF_LEN];
+ 	struct timespec64 ts;
+-	struct rtc_time tm;
++	struct tm tm;
+ 
+ 	memset_s(timebuf, RTC_TIME_BUF_LEN, 0, RTC_TIME_BUF_LEN);
+ 	ktime_get_real_ts64(&ts);
+-	rtc_time_to_tm(ts.tv_sec - (sys_tz.tz_minuteswest * 60L), &tm);
++	dhd_time_to_tm(ts.tv_sec - (sys_tz.tz_minuteswest * 60L), &tm);
+ 	scnprintf(timebuf, RTC_TIME_BUF_LEN,
+ 			"%02d:%02d:%02d.%06lu",
+ 			tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec/NSEC_PER_USEC);
+diff --git a/wl_cfg80211.c b/wl_cfg80211.c
+index b736ab4..90a4b6f 100755
+--- a/wl_cfg80211.c
++++ b/wl_cfg80211.c
+@@ -614,7 +614,11 @@ static int wl_cfg80211_is_wfa_cap_ie(wlcfg_assoc_info_t *info, struct bcm_cfg802
+ /*
+  * cfg80211_ops api/callback list
+  */
+-static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed);
++static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
++	u32 changed);
+ #ifdef WLAIBSS_MCHAN
+ static bcm_struct_cfgdev* bcm_cfg80211_add_ibss_if(struct wiphy *wiphy, char *name);
+ static s32 bcm_cfg80211_del_ibss_if(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev);
+@@ -658,6 +662,9 @@ static s32 wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ static s32
+ wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
+ 	enum nl80211_tx_power_setting type, s32 mbm);
+ #else
+ static s32
+@@ -666,7 +673,14 @@ wl_cfg80211_set_tx_power(struct wiphy *wiphy,
+ #endif /* WL_CFG80211_P2P_DEV_IF */
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy,
+-	struct wireless_dev *wdev, s32 *dbm);
++	struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++	unsigned int link_id,
++#endif
++	s32 *dbm);
+ #else
+ static s32 wl_cfg80211_get_tx_power(struct wiphy *wiphy, s32 *dbm);
+ #endif /* WL_CFG80211_P2P_DEV_IF */
+@@ -793,6 +807,9 @@ s32 wl_cfg80211_add_del_bss(struct bcm_cfg80211 *cfg,
+ 	wl_iftype_t brcm_iftype, s32 del, u8 *addr);
+ #ifdef WL_CFG80211_MONITOR
+ int wl_cfg80211_set_monitor_channel(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
++	struct net_device *dev,
++#endif
+ 	struct cfg80211_chan_def *chandef);
+ #endif /* WL_CFG80211_MONITOR */
+ #ifdef GTK_OFFLOAD_SUPPORT
+@@ -3595,7 +3612,11 @@ static s32 wl_set_retry(struct net_device *dev, u32 retry, bool l)
+ 	return err;
+ }
+ 
+-static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed)
++static s32 wl_cfg80211_set_wiphy_params(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
++	u32 changed)
+ {
+ 	struct bcm_cfg80211 *cfg = (struct bcm_cfg80211 *)wiphy_priv(wiphy);
+ 	struct net_device *ndev = bcmcfg_to_prmry_ndev(cfg);
+@@ -7849,6 +7870,9 @@ exit:
+ static s32
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ wl_cfg80211_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
+ 	enum nl80211_tx_power_setting type, s32 mbm)
+ #else
+ wl_cfg80211_set_tx_power(struct wiphy *wiphy,
+@@ -7898,7 +7922,14 @@ wl_cfg80211_set_tx_power(struct wiphy *wiphy,
+ static s32
+ #if defined(WL_CFG80211_P2P_DEV_IF)
+ wl_cfg80211_get_tx_power(struct wiphy *wiphy,
+-	struct wireless_dev *wdev, s32 *dbm)
++	struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	int radio_idx,
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++	unsigned int link_id,
++#endif
++	s32 *dbm)
+ #else
+ wl_cfg80211_get_tx_power(struct wiphy *wiphy, s32 *dbm)
+ #endif /* WL_CFG80211_P2P_DEV_IF */
+@@ -11518,8 +11549,14 @@ wl_cfg80211_mgmt_tx(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 
+ 	action_frame = &af_params->action_frame;
+ 
+-	/* Add the packet Id */
++	/* The firmware uses a separate 32-bit packet ID. */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++	action_frame->packetId = cfg->send_action_id++;
++	if (!action_frame->packetId)
++		action_frame->packetId = cfg->send_action_id++;
++#else
+ 	action_frame->packetId = id;
++#endif
+ 	WL_DBG(("action frame %d\n", action_frame->packetId));
+ 	/* Add BSSID */
+ 	memcpy(&action_frame->da, &mgmt->da[0], ETHER_ADDR_LEN);
+@@ -21785,7 +21822,11 @@ int wl_cfg80211_hang(struct net_device *dev, u16 reason)
+ #ifdef BCMDONGLEHOST
+ #ifdef SOFTAP_SEND_HANGEVT
+ 	if (dhd->op_mode & DHD_FLAG_HOSTAP_MODE) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
++		cfg80211_del_sta(dev->ieee80211_ptr, hang_mac, GFP_ATOMIC);
++#else
+ 		cfg80211_del_sta(dev, hang_mac, GFP_ATOMIC);
++#endif
+ 	} else
+ #endif /* SOFTAP_SEND_HANGEVT */
+ #endif /* BCMDONGLEHOST */
+diff --git a/wl_cfgvif.c b/wl_cfgvif.c
+index f0d5b26..edb3643 100755
+--- a/wl_cfgvif.c
++++ b/wl_cfgvif.c
+@@ -5880,7 +5880,11 @@ wl_cfg80211_set_mac_acl(struct wiphy *wiphy, struct net_device *cfgdev,
+ 
+ #ifdef WL_CFG80211_MONITOR
+ int
+-wl_cfg80211_set_monitor_channel(struct wiphy *wiphy, struct cfg80211_chan_def *chandef)
++wl_cfg80211_set_monitor_channel(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
++	struct net_device *dev,
++#endif
++	struct cfg80211_chan_def *chandef)
+ {
+ 	int err = BCME_OK;
+ 	struct bcm_cfg80211 *cfg;

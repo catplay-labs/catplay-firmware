@@ -7,9 +7,10 @@ Upstream-Status: Pending
 
 ---
 diff --git a/drivers/reset/Kconfig b/drivers/reset/Kconfig
+index 3168ab1ee..71d79384b 100644
 --- a/drivers/reset/Kconfig
 +++ b/drivers/reset/Kconfig
-@@ -308,6 +308,16 @@
+@@ -332,6 +332,16 @@ config RESET_SOCFPGA
  	  This enables the reset driver for the SoCFPGA ARMv7 platforms. This
  	  driver gets initialized early during platform init calls.
  
@@ -27,11 +28,12 @@ diff --git a/drivers/reset/Kconfig b/drivers/reset/Kconfig
  	bool "Sunplus SoCs Reset Driver" if COMPILE_TEST
  	default ARCH_SUNPLUS
 diff --git a/drivers/reset/Makefile b/drivers/reset/Makefile
+index 45ad17062..e994f71f4 100644
 --- a/drivers/reset/Makefile
 +++ b/drivers/reset/Makefile
-@@ -40,6 +40,7 @@
- obj-$(CONFIG_RESET_SIMPLE) += reset-simple.o
+@@ -42,6 +42,7 @@ obj-$(CONFIG_RESET_SIMPLE) += reset-simple.o
  obj-$(CONFIG_RESET_SKY1) += reset-sky1.o
+ obj-$(CONFIG_RESET_SKY1_AUDSS) += reset-sky1-audss.o
  obj-$(CONFIG_RESET_SOCFPGA) += reset-socfpga.o
 +obj-$(CONFIG_RESET_SUN300I_V821) += reset-sun300i-v821.o
  obj-$(CONFIG_RESET_SUNPLUS) += reset-sunplus.o
@@ -39,6 +41,7 @@ diff --git a/drivers/reset/Makefile b/drivers/reset/Makefile
  obj-$(CONFIG_RESET_TENSTORRENT_ATLANTIS) += reset-tenstorrent-atlantis.o
 diff --git a/drivers/reset/reset-sun300i-v821.c b/drivers/reset/reset-sun300i-v821.c
 new file mode 100644
+index 000000000..6f2fd9999
 --- /dev/null
 +++ b/drivers/reset/reset-sun300i-v821.c
 @@ -0,0 +1,95 @@

@@ -7,7 +7,6 @@ AIC_SRC = "git://github.com/radxa-pkg/aic8800;protocol=https"
 
 SRC_URI = " \
     ${AIC_SRC};branch=${SRCBRANCH} \
-    file://fix-linux-7.2-sdio-build.patch \
     file://regulators.patch \
     file://ax1800.patch \
     file://rwnx_send_bcn.patch \
@@ -23,7 +22,7 @@ SRC_URI = " \
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/aic8800:"
 
-SRCREV = "6e076049b719ac2ff7ce5c92786a680407b11cdb"
+SRCREV = "eae57ef2297ce7b897549173ea787f01f35631df"
 
 SRC_DIR = "${UNPACKDIR}/${BP}"
 COMPILE_DIR = "${SRC_DIR}/src/SDIO/driver_fw/driver/aic8800"

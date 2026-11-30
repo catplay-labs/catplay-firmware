@@ -759,7 +759,7 @@ new file mode 100644
 diff --git a/crypto/algif_skcipher.c b/crypto/algif_skcipher.c
 --- a/crypto/algif_skcipher.c
 +++ b/crypto/algif_skcipher.c
-@@ -310,10 +310,16 @@
+@@ -384,15 +384,21 @@
  
  static void *skcipher_bind(const char *name)
  {
@@ -769,6 +769,11 @@ diff --git a/crypto/algif_skcipher.c b/crypto/algif_skcipher.c
 +		"ofb-aes-ak3918", "ctr-aes-ak3918",
 +	};
  	u32 mask = AF_ALG_CRYPTOAPI_MASK;
+ 	int err;
+ 
+ 	err = af_alg_check_restriction(name, skcipher_allowlist);
+ 	if (err)
+ 		return ERR_PTR(err);
  
  	/* The recv path waits for async skcipher requests to complete. */
 -	if (!strcmp(name, "ctr(aes)"))

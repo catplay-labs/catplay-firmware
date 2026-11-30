@@ -9,6 +9,12 @@ SRC_URI = " \
     ${BCMDHD_SRC};branch=${SRCBRANCH} \
     file://0001-fixes.patch \
     file://0002-fixes.patch \
+    file://0003-update-cfg80211-callbacks-for-linux-7.1.patch \
+    file://0004-fix-dump-station-call-for-linux-7.1.patch \
+    file://0005-restore-strncpy-for-linux-7.2.patch \
+    file://0006-update-remain-on-channel-for-linux-7.2.patch \
+    file://0007-use-cfg80211-cookies-for-linux-7.3.patch \
+    file://0008-complete-linux-7.3-support-for-coreelec.patch \
 "
 
 SRCREV = "b2541e247f88e84873041cad9d2605aa4202d352"

@@ -1,0 +1,92 @@
+From ab3846590a685d320b2ac05d02cc02acdc62eb6e Mon Sep 17 00:00:00 2001
+From: Igor Pecovnik <igor@armbian.com>
+Date: Tue, 1 Sep 2026 06:17:39 +0200
+Subject: [PATCH] Fix build on Linux 7.2: remain_on_channel() gained an rx_addr
+ argument
+
+With strncpy() restored the build gets further and then fails again:
+
+    wl_cfg80211.c:12225:30: error: initialization of
+      'int (*)(struct wiphy *, struct wireless_dev *,
+               struct ieee80211_channel *, unsigned int, u64 *, const u8 *)'
+      from incompatible pointer type
+      's32 (*)(struct wiphy *, struct wireless_dev *,
+               struct ieee80211_channel *, unsigned int, u64 *)'
+
+Linux 7.2 added a trailing "const u8 *rx_addr" to the remain_on_channel
+operation in struct cfg80211_ops (include/net/cfg80211.h). The neighbouring
+cancel_remain_on_channel is unchanged.
+
+Add the parameter to wl_cfgscan_remain_on_channel(), definition and prototype
+both, behind a LINUX_VERSION_CODE gate nested inside the existing
+WL_CFG80211_P2P_DEV_IF branch, matching how the rest of this file handles API
+churn. The argument is referenced via BCM_REFERENCE() and otherwise ignored:
+it identifies the address to receive frames on for MLO, which this driver does
+not support, so the pre-7.2 behaviour is what we want to keep.
+
+Build-tested on kernel 7.2.2 (v7.2.2), arm64, cross-compiled with
+aarch64-linux-gnu-gcc 15.2.0, driving the kernel Makefile with M= exactly as
+the DKMS rules do:
+
+  before this series: fails, 39 objects, 0 modules
+  after this series:  exit 0, 65 objects, 2 modules
+
+against the same fully-built kernel tree, so modpost resolves against a real
+Module.symvers (21437 symbols) rather than an empty one. Output is a genuine
+aarch64 module, vermagic "7.2.2 SMP preempt mod_unload aarch64". The 187
+remaining warnings are pre-existing vendor noise, 181 of them
+-Wmissing-prototypes; this change adds no new warning classes.
+
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
+
+Upstream-Status: Backport [https://github.com/armbian/bcmdhd-dkms/commit/ab3846590a685d320b2ac05d02cc02acdc62eb6e]
+
+diff --git a/wl_cfgscan.c b/wl_cfgscan.c
+index 65c0148..c620fd4 100755
+--- a/wl_cfgscan.c
++++ b/wl_cfgscan.c
+@@ -5653,8 +5653,15 @@ wl_priortize_scan_over_listen(struct bcm_cfg80211 *cfg,
+ 
+ s32
+ #if defined(WL_CFG80211_P2P_DEV_IF)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
++/* 7.2 added rx_addr to the remain_on_channel op; unused here (no MLO support) */
++wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
++	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie,
++	const u8 *rx_addr)
++#else
+ wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie)
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0) */
+ #else
+ wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct ieee80211_channel *channel,
+@@ -5669,6 +5676,9 @@ wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+ 	struct wireless_dev *wdev;
+ 
++#if defined(WL_CFG80211_P2P_DEV_IF) && LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
++	BCM_REFERENCE(rx_addr);
++#endif
+ 	RETURN_EIO_IF_NOT_UP(cfg);
+ 
+ 	ndev = cfgdev_to_wlc_ndev(cfgdev, cfg);
+diff --git a/wl_cfgscan.h b/wl_cfgscan.h
+index d92ca6d..da2046d 100755
+--- a/wl_cfgscan.h
++++ b/wl_cfgscan.h
+@@ -148,8 +148,14 @@ extern void wl_cfgscan_listen_complete_work(struct work_struct *work);
+ extern s32 wl_cfgscan_notify_listen_complete(struct bcm_cfg80211 *cfg);
+ extern s32 wl_cfgscan_cancel_listen_on_channel(struct bcm_cfg80211 *cfg, bool notify_user);
+ #if defined(WL_CFG80211_P2P_DEV_IF)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
++extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
++	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie,
++	const u8 *rx_addr);
++#else
+ extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct ieee80211_channel *channel, unsigned int duration, u64 *cookie);
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0) */
+ #else
+ extern s32 wl_cfgscan_remain_on_channel(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev,
+ 	struct ieee80211_channel *channel, enum nl80211_channel_type channel_type,
