@@ -388,6 +388,8 @@
 			clocks = <&ccu CLK_UART0>;
 			clock-names = "baudclk";
 			resets = <&ccu RST_BUS_UART0>;
+			dmas = <&dma 14>, <&dma 14>;
+			dma-names = "tx", "rx";
 			reg-shift = <2>;
 			reg-io-width = <4>;
 			fifo-size = <64>;
@@ -403,6 +405,8 @@
 			clocks = <&ccu CLK_UART1>;
 			clock-names = "baudclk";
 			resets = <&ccu RST_BUS_UART1>;
+			dmas = <&dma 15>, <&dma 15>;
+			dma-names = "tx", "rx";
 			reg-shift = <2>;
 			reg-io-width = <4>;
 			fifo-size = <128>;
@@ -416,6 +420,8 @@
 			clocks = <&ccu CLK_UART2>;
 			clock-names = "baudclk";
 			resets = <&ccu RST_BUS_UART2>;
+			dmas = <&dma 16>, <&dma 16>;
+			dma-names = "tx", "rx";
 			reg-shift = <2>;
 			reg-io-width = <4>;
 			fifo-size = <128>;
@@ -429,6 +435,8 @@
 			clocks = <&ccu CLK_UART3>;
 			clock-names = "baudclk";
 			resets = <&ccu RST_BUS_UART3>;
+			dmas = <&dma 17>, <&dma 17>;
+			dma-names = "tx", "rx";
 			reg-shift = <2>;
 			reg-io-width = <4>;
 			fifo-size = <128>;
