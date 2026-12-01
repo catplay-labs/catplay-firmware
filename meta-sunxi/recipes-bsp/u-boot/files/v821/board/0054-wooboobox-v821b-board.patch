@@ -312,7 +312,7 @@ diff --git a/board/allwinner/wooboobox_v821b/board.c b/board/allwinner/wooboobox
 new file mode 100644
 --- /dev/null
 +++ b/board/allwinner/wooboobox_v821b/board.c
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,158 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +
 +#include <init.h>
@@ -323,6 +323,8 @@ new file mode 100644
 +
 +#ifdef CONFIG_XPL_BUILD
 +#include <cpu_func.h>
++#include <malloc.h>
++#include <asm/cache.h>
 +#include <spl.h>
 +#include <wdt.h>
 +#include <linux/errno.h>
@@ -365,8 +367,8 @@ new file mode 100644
 +
 +
 +#if CONFIG_IS_ENABLED(SPI_SUNXI_SPIF)
-+static struct sunxi_spif_desc desc __aligned(64);
-+static u8 bounce[SUNXI_SPIF_MAX_DATA] __aligned(64);
++static struct sunxi_spif_desc desc[SUNXI_SPIF_MAX_DESCS] __aligned(64);
++static u8 *bounce;
 +
 +static int spif_clock(void *priv, unsigned long rate)
 +{
@@ -378,9 +380,16 @@ new file mode 100644
 +{
 +	int ret;
 +
++	/* SPI probing runs after DRAM and the relocated SPL allocator are ready. */
++	if (!bounce) {
++		bounce = memalign(ARCH_DMA_MINALIGN, SUNXI_SPIF_MAX_DATA);
++		if (!bounce)
++			return -ENOMEM;
++	}
++
 +	*core = (struct sunxi_spif) {
 +		.base = (void __iomem *)SUNXI_SPIF_BASE,
-+		.desc = &desc,
++		.desc = desc,
 +		.buffer = bounce,
 +		.set_clock = spif_clock,
 +		/* Matches woo.dts: mode 0, delay 25, max 100 MHz. */
