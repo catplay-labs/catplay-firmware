@@ -1,5 +1,8 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/files/v851s3:${THISDIR}/files:"
 
+# Per-stage Kconfig keeps this common patch opt-in on every machine.
+SRC_URI:append = " file://shared/0041-spl-zlib-o3.patch"
+
 # Both sunxi ports use one upstream revision and the same source patchset.
 C2A_UBOOT_GIT_URI = "git://github.com/u-boot/u-boot.git;protocol=https;branch=main"
 C2A_UBOOT_SRCREV = "3cb2cbbc75aa7fe2391f662607d6b2f46c1292a7"
@@ -7,7 +10,7 @@ C2A_UBOOT_VERSION = "2027.01+git"
 C2A_UBOOT_REPLACED_URI = "git://source.denx.de/u-boot/u-boot.git;protocol=https;branch=master;tag=v${PV} file://CVE-2026-33243.patch"
 
 SRC_URI:remove:v851s = "${C2A_UBOOT_REPLACED_URI}"
-SRC_URI:remove:v821 = "${C2A_UBOOT_REPLACED_URI} file://shared/0041-spl-zlib-o3.patch"
+SRC_URI:remove:v821 = "${C2A_UBOOT_REPLACED_URI}"
 SRC_URI:prepend:v851s = "${C2A_UBOOT_GIT_URI} "
 SRC_URI:prepend:v821 = "${C2A_UBOOT_GIT_URI} "
 SRCREV:v851s = "${C2A_UBOOT_SRCREV}"
@@ -147,7 +150,6 @@ C2A_UBOOT_SHARED_FILES = " \
     file://shared/riscv/0014-riscv-spl-dtb-alignment.patch \
     file://shared/nand/0030-v851s-gigadevice-clone.patch \
     file://shared/nand/0038-spinand-spl-nodm-poc.patch \
-    file://shared/0041-spl-zlib-o3.patch \
     file://shared/0044-spl-crc32-slicing4.patch \
     file://shared/nor/0060-spi-nor-spl-manufacturers.patch \
     file://shared/spl/0071-tpl-legacy-uimage-loader.patch \

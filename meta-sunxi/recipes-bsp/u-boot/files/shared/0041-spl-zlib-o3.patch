@@ -1,22 +1,51 @@
-Subject: [PATCH] spl: compile gzip decompressor with -O3
+Subject: [PATCH] lib: make gzip speed optimization configurable per build stage
 Upstream-Status: Pending
 
-The V851S SPL spends most FIT load time outside NAND reads. Keep the
-compression-sensitive zlib code at -O3 while the rest of SPL uses -Oz.
-The standalone object preserves its optimization through the LTO link.
+Keep -O3 and the standalone non-LTO zlib object opt-in. U-Boot proper and
+XPL have independent default-off Kconfig settings, allowing the patch to
+be applied to every machine without changing its optimization policy.
 
----
- lib/zlib/Makefile | 4 ++++
- 1 file changed, 4 insertions(+)
-
+diff --git a/lib/Kconfig b/lib/Kconfig
+--- a/lib/Kconfig
++++ b/lib/Kconfig
+@@ -968,6 +968,25 @@
+ 	help
+ 	  This enables support for GZIP compression algorithm.
+ 
++config GZIP_OPTIMIZE_SPEED
++	bool "Optimize gzip decompression for speed in U-Boot proper"
++	depends on ZLIB
++	default n
++	help
++	  Compile the zlib backend with -O3 and without link-time optimization,
++	  independently of the optimization level used by the rest of U-Boot.
++	  This can improve gzip decompression speed at the cost of code size.
++	  XPL builds use XPL_GZIP_OPTIMIZE_SPEED instead.
++
++config XPL_GZIP_OPTIMIZE_SPEED
++	bool "Optimize gzip decompression for speed in XPL"
++	depends on SPL_ZLIB || TPL_ZLIB
++	default n
++	help
++	  Compile the zlib backend with -O3 and without link-time optimization
++	  in preloader builds. This is independent of the setting for U-Boot
++	  proper and can increase the preloader size.
++
+ config ZLIB_UNCOMPRESS
+ 	bool "Enables zlib's uncompress() functionality"
+ 	help
 diff --git a/lib/zlib/Makefile b/lib/zlib/Makefile
 --- a/lib/zlib/Makefile
 +++ b/lib/zlib/Makefile
-@@ -3,4 +3,8 @@
+@@ -3,4 +3,12 @@
  # (C) Copyright 2000-2006
  # Wolfgang Denk, DENX Software Engineering, wd@denx.de.
  
-+ifeq ($(CONFIG_SPL_BUILD),y)
++gzip-speed-config := $(CONFIG_GZIP_OPTIMIZE_SPEED)
++ifeq ($(CONFIG_XPL_BUILD),y)
++gzip-speed-config := $(CONFIG_XPL_GZIP_OPTIMIZE_SPEED)
++endif
++ifeq ($(gzip-speed-config),y)
 +CFLAGS_zlib.o += -O3 -fno-lto
 +endif
 +
