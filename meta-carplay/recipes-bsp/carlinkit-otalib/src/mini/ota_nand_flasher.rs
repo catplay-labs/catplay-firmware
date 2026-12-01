@@ -126,7 +126,7 @@ struct MtdEntry<'a> {
 struct MtdDevice {
     fd: SmallFd,
     info: MtdInfo,
-    dt_offset: u32,
+    flash_offset: u32,
 }
 
 struct Target<'a> {
@@ -247,17 +247,20 @@ impl MtdDevice {
             mtd_guard::GuardError::Busy => FlashError::Busy,
             mtd_guard::GuardError::Io => FlashError::Io,
         })?;
-        // Only the NAND ROM-slot layout uses a physical DT offset. NOR uses
+        // Only the NAND ROM-slot layout uses a physical flash offset. NOR uses
         // partition-relative linear writes, including mtdparts-created partitions.
-        let dt_offset = if matches!(info.kind, MTD_NANDFLASH | MTD_MLCNANDFLASH) {
-            Self::read_dt_reg(entry.number, entry.size)?
+        let flash_offset = if matches!(info.kind, MTD_NANDFLASH | MTD_MLCNANDFLASH) {
+            Self::read_partition_offset(
+                &alloc::format!("/sys/class/mtd/mtd{}", entry.number),
+                entry.size,
+            )?
         } else {
             0
         };
         Ok(Self {
             fd,
             info,
-            dt_offset,
+            flash_offset,
         })
     }
 
@@ -373,12 +376,22 @@ impl MtdDevice {
         Ok(path)
     }
 
-    // PoC supports DT fixed-partitions with #address-cells = #size-cells = 1.
-    // /proc/mtd gives names and sizes, while this property supplies flash offset.
-    fn read_dt_reg(number: u32, expected_size: u32) -> Result<u32, FlashError> {
-        use core::fmt::Write;
-        let mut path = alloc::string::String::from("/sys/class/mtd/mtd");
-        write!(&mut path, "{number}/of_node/reg").map_err(|_| FlashError::Io)?;
+    // sysfs covers both mtdparts-created and DT partitions. Older kernels
+    // without the offset attribute can still use fixed-partitions' reg.
+    fn read_partition_offset(directory: &str, expected_size: u32) -> Result<u32, FlashError> {
+        let path = alloc::format!("{directory}/offset");
+        if let Ok(fd) = SmallFd::open_readonly(&path) {
+            let mut offset = [0u8; 32];
+            let n = fd.read(&mut offset).map_err(|_| FlashError::BadMtdTable)?;
+            if n == offset.len() {
+                return Err(FlashError::BadMtdTable);
+            }
+            return core::str::from_utf8(&offset[..n])
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .ok_or(FlashError::BadMtdTable);
+        }
+        let path = alloc::format!("{directory}/of_node/reg");
         let fd = SmallFd::open_readonly(&path).map_err(|_| FlashError::BadMtdTable)?;
         let mut reg = [0u8; 16];
         let n = fd.read(&mut reg).map_err(|_| FlashError::BadMtdTable)?;
@@ -444,7 +457,7 @@ fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(),
     let page = target.mtd.info.writesize;
     let erase = target.mtd.info.erasesize;
     // ROM page numbers are absolute; this MTD partition must begin at flash 0.
-    if target.mtd.dt_offset != 0 {
+    if target.mtd.flash_offset != 0 {
         return Err(FlashError::Geometry);
     }
     if platform_is_v851s(platform) && page != 2048 {
@@ -554,6 +567,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cmdline_partition_offset_does_not_require_a_dt_node() {
+        let directory =
+            std::env::temp_dir().join(alloc::format!("c2a-mtd-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (text, expected) in [("0\n", 0), ("2097152\n", 2097152), ("27262976\n", 27262976)] {
+            std::fs::write(directory.join("offset"), text).unwrap();
+            assert_eq!(
+                MtdDevice::read_partition_offset(directory.to_str().unwrap(), 1048576),
+                Ok(expected)
+            );
+        }
+        for text in ["", "garbage\n", "4294967296\n", "-1\n"] {
+            std::fs::write(directory.join("offset"), text).unwrap();
+            assert_eq!(
+                MtdDevice::read_partition_offset(directory.to_str().unwrap(), 1048576),
+                Err(FlashError::BadMtdTable)
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_flash_offset_is_used_only_when_sysfs_offset_is_missing() {
+        let directory =
+            std::env::temp_dir().join(alloc::format!("c2a-mtd-dt-offset-{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("of_node")).unwrap();
+        let mut reg = 2097152u32.to_be_bytes().to_vec();
+        reg.extend_from_slice(&1048576u32.to_be_bytes());
+        std::fs::write(directory.join("of_node/reg"), &reg).unwrap();
+        assert_eq!(
+            MtdDevice::read_partition_offset(directory.to_str().unwrap(), 1048576),
+            Ok(2097152)
+        );
+        assert_eq!(
+            MtdDevice::read_partition_offset(directory.to_str().unwrap(), 2097152),
+            Err(FlashError::BadMtdTable)
+        );
+        std::fs::write(directory.join("offset"), "0\n").unwrap();
+        assert_eq!(
+            MtdDevice::read_partition_offset(directory.to_str().unwrap(), 1048576),
+            Ok(0)
+        );
+        std::fs::write(directory.join("offset"), "invalid").unwrap();
+        assert_eq!(
+            MtdDevice::read_partition_offset(directory.to_str().unwrap(), 1048576),
+            Err(FlashError::BadMtdTable)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn linear_writer_skips_erased_tail_and_detects_dirty_tail() {
         let path = std::env::temp_dir().join(alloc::format!(
             "c2aota-linear-tail-{}.bin",
@@ -583,7 +647,7 @@ mod tests {
                     writesize: 16,
                     ..Default::default()
                 },
-                dt_offset: 0,
+                flash_offset: 0,
             },
             blocks: vec![0, 128],
             slots: Vec::new(),
@@ -683,7 +747,7 @@ mod tests {
                     writesize: 1,
                     ..Default::default()
                 },
-                dt_offset: 0,
+                flash_offset: 0,
             },
             blocks: Vec::new(),
             slots: Vec::new(),
