@@ -182,6 +182,7 @@ C2A_UBOOT_V851_FILES = " \
     file://spl/0039-sunxi-spinand-spl-loader.patch \
     file://spl/0040-v851s-fel-spinand-linux-stage.patch \
     file://spl/0042-v851s-spl-dcache-poc.patch \
+    file://spl/0075-sunxi-spif-spinand-spl-loader.patch \
     file://v851s_defconfig \
     file://v851s_defconfig_fel \
     file://v851s_defconfig_staging \
@@ -254,7 +255,8 @@ do_compile:v851s() {
     v851_apply_soc_overlay "${B}/v851-main"
     grep -q '^# CONFIG_SPL_RAM_DEVICE is not set$' "${B}/v851-main/.config"
     grep -q '^# CONFIG_SPL_SUNXI_FORCE_BOOT_DEVICE is not set$' "${B}/v851-main/.config"
-    grep -q '^CONFIG_SPL_SUNXI_SPI_NAND=y$' "${B}/v851-main/.config"
+    grep -q '^CONFIG_SPL_SUNXI_SPIF_NAND=y$' "${B}/v851-main/.config"
+    grep -q '^# CONFIG_SPL_SUNXI_SPI_NAND is not set$' "${B}/v851-main/.config"
     grep -q '^CONFIG_EGON_MAX_SIZE=0x1e000$' "${B}/v851-main/.config"
     grep -Fq 'CONFIG_BOOTCOMMAND="bootm 0x41000000"' "${B}/v851-main/.config"
     oe_runmake -C "${S}" O="${B}/v851-main" CROSS_COMPILE="${TARGET_PREFIX}" \

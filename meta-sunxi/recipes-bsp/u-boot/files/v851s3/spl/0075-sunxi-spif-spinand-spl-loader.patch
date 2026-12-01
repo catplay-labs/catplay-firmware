@@ -1,0 +1,479 @@
+Subject: [PATCH] sunxi: add SPIF NAND SPL loader with board-owned setup
+
+Upstream-Status: Inappropriate [CatPlay V851S/V553 board port]
+
+Keep the SPI0 NAND loader available but select the shared SPIF DMA engine
+for V851S/V553. Reuse the NAND page/ECC/bad-block and FIT readers.
+Map the SPL SRAM section executable and cacheable, while keeping the MMU
+translation-table section non-cacheable. DMA uses per-operation cache handling.
+
+---
+diff --git a/arch/arm/mach-sunxi/Kconfig b/arch/arm/mach-sunxi/Kconfig
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -1328,7 +1328,48 @@
+ 	  The flash writer must use the same region and skip rule. This option
+ 	  replaces the SRAM FIT handoff when the boot source is SPI or NAND.
+ 
+-if SPL_SUNXI_SPI_NAND
++config SPL_SUNXI_SPIF_NAND
++	bool "Load images from SPI NAND through the dedicated SPIF controller"
++	depends on SPL && MACH_SUN8I_V851S && !SPL_SPI_SUNXI && !SPL_SUNXI_SPI_NAND && !SPL_DM_SPI
++	select SPL_MTD_SPI_NAND
++	select SPL_SPI_SUNXI_SPIF
++	help
++	  Reuse the non-DM bad-block/ECC aware NAND reader with SPIF DMA.
++	  Board setup uses board_sunxi_spif_init(), like the V821 port.
++	  The older SPI0 loader remains available as SPL_SUNXI_SPI_NAND.
++
++if SPL_SUNXI_SPIF_NAND
++
++config SPL_SUNXI_SPIF_NAND_CLOCK_HZ
++	int "SPIF NAND maximum SCK frequency"
++	range 1000000 100000000
++	default 100000000
++
++config SPL_SUNXI_SPIF_NAND_MODE
++	int "SPIF NAND SPI mode (CPOL/CPHA)"
++	range 0 3
++	default 0
++
++config SPL_SUNXI_SPIF_NAND_SAMPLE_MODE
++	int "SPIF NAND sample mode"
++	range 0 7
++	default 0
++
++config SPL_SUNXI_SPIF_NAND_SAMPLE_DELAY
++	int "SPIF NAND sample delay"
++	range 0 63
++	default 25
++
++config SPL_SUNXI_SPIF_NAND_DTR
++	bool "Use GD5F1GM7RE / D8:81 Quad DTR EEh cache reads"
++	help
++	  Match the Linux GD5F1GM7RE operation: SDR command, four-byte
++	  Quad DTR column, eight Quad DTR dummy bytes and Quad DTR RX.
++	  Leave disabled for the Foresee FS35ND01G-S1F1 (SDR 6Bh).
++
++endif
++
++if SPL_SUNXI_SPI_NAND || SPL_SUNXI_SPIF_NAND
+ 
+ config SPL_SUNXI_DCACHE
+ 	bool "Enable D-cache in sunxi SPI-NAND SPL"
+@@ -1458,7 +1499,7 @@
+ 	hex "SPI NAND uncorrectable ECC status value"
+ 	default 0x20
+ 
+-endif # SPL_SUNXI_SPI_NAND
++endif # SPL_SUNXI_SPI_NAND || SPL_SUNXI_SPIF_NAND
+ 
+ config PINE64_DT_SELECTION
+ 	bool "Enable Pine64 device tree selection code"
+diff --git a/arch/arm/mach-sunxi/Makefile b/arch/arm/mach-sunxi/Makefile
+--- a/arch/arm/mach-sunxi/Makefile
++++ b/arch/arm/mach-sunxi/Makefile
+@@ -41,6 +41,7 @@
+ obj-$(CONFIG_DRAM_SUN9I)	+= dram_sun9i.o
+ obj-$(CONFIG_SPL_SPI_SUNXI)	+= spl_spi_sunxi.o
+ obj-$(CONFIG_SPL_SUNXI_SPI_NAND)	+= spl_spi_sunxi.o
++obj-$(CONFIG_SPL_SUNXI_SPIF_NAND)	+= spl_spif_nand.o
+ obj-$(CONFIG_SUNXI_DRAM_DW)	+= dram_sunxi_dw.o
+ obj-$(CONFIG_SUNXI_DRAM_DW)	+= dram_timings/
+ obj-$(CONFIG_DRAM_SUN50I_H6)	+= dram_sun50i_h6.o dram_dw_helpers.o
+diff --git a/board/sunxi/Makefile b/board/sunxi/Makefile
+--- a/board/sunxi/Makefile
++++ b/board/sunxi/Makefile
+@@ -12,3 +12,7 @@
+ obj-$(CONFIG_MACH_SUN5I)	+= dram_sun5i_auto.o
+ obj-$(CONFIG_MACH_SUN7I)	+= dram_sun5i_auto.o
+ obj-$(CONFIG_$(PHASE_)CHIP_DIP_SCAN)	+= chip.o
++
++ifdef CONFIG_XPL_BUILD
++obj-$(CONFIG_SPL_SUNXI_SPIF_NAND) += spif.o
++endif
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -77,7 +77,7 @@
+ obj-$(CONFIG_SPI_SN_F_OSPI) += spi-sn-f-ospi.o
+ obj-$(CONFIG_SPI_SUNXI) += spi-sunxi.o
+ obj-$(CONFIG_$(PHASE_)SPI_SUNXI_SPIF) += sunxi_spif_core.o
+-ifeq ($(CONFIG_$(PHASE_)DM),y)
++ifeq ($(CONFIG_$(PHASE_)DM_SPI),y)
+ obj-$(CONFIG_$(PHASE_)SPI_SUNXI_SPIF) += sunxi_spif.o
+ endif
+ 
+diff --git a/arch/arm/mach-sunxi/spl_spif_nand.c b/arch/arm/mach-sunxi/spl_spif_nand.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/mach-sunxi/spl_spif_nand.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* NAND protocol and image loading over the shared SPIF descriptor engine. */
++#include <image.h>
++#include <spl.h>
++#include <spl_load.h>
++#include <sunxi_spif.h>
++#include <linux/errno.h>
++#include <linux/libfdt.h>
++#include <linux/mtd/spinand_spl.h>
++
++
++
++/* The page reader owns PAGE READ, readiness/ECC and bad-block mapping. */
++static int spif_nand_transfer(void *priv, const u8 *cmd, unsigned int cmd_len,
++			      void *data, unsigned int data_len)
++{
++	struct sunxi_spif *core = priv;
++	struct spi_mem_op op =
++		SPI_MEM_OP(SPI_MEM_OP_CMD(0, 1), SPI_MEM_OP_NO_ADDR,
++			   SPI_MEM_OP_NO_DUMMY, SPI_MEM_OP_NO_DATA);
++
++	if (!cmd || !cmd_len || (data_len && !data))
++		return -EINVAL;
++	op.cmd.opcode = cmd[0];
++	switch (cmd[0]) {
++	case 0x9f:
++		if (cmd_len != 2 || !data_len)
++			return -EINVAL;
++		op.dummy.nbytes = 1;
++		op.dummy.buswidth = 1;
++		break;
++	case 0x0f:
++		if (cmd_len != 2 || data_len != 1)
++			return -EINVAL;
++		op.addr.nbytes = 1;
++		op.addr.buswidth = 1;
++		op.addr.val = cmd[1];
++		break;
++	case 0x1f:
++		if (cmd_len != 3 || data_len)
++			return -EINVAL;
++		op.addr.nbytes = 1;
++		op.addr.buswidth = 1;
++		op.addr.val = cmd[1];
++		op.data.dir = SPI_MEM_DATA_OUT;
++		op.data.nbytes = 1;
++		op.data.buswidth = 1;
++		op.data.buf.out = cmd + 2;
++		break;
++	case 0x13:
++		if (cmd_len != 4 || data_len)
++			return -EINVAL;
++		op.addr.nbytes = 3;
++		op.addr.buswidth = 1;
++		op.addr.val = ((u32)cmd[1] << 16) | ((u32)cmd[2] << 8) | cmd[3];
++		break;
++	case 0xee:
++		if (!IS_ENABLED(CONFIG_SPL_SUNXI_SPIF_NAND_DTR))
++			return -EOPNOTSUPP;
++		fallthrough;
++	case 0x6b:
++		if (cmd_len != 4 || !data_len ||
++		    data_len > CONFIG_SPL_SUNXI_SPI_NAND_PAGE_SIZE)
++			return -EINVAL;
++		op.addr.val = ((u32)cmd[1] << 8) | cmd[2];
++		if (cmd[0] == 0xee) {
++			/* GD5F1GM7RE and D8:81: CMD SDR, ADDR/DUMMY/DATA Quad DTR. */
++			op.addr.nbytes = 4;
++			op.addr.buswidth = 4;
++			op.addr.dtr = true;
++			op.dummy.nbytes = 8;
++			op.dummy.buswidth = 4;
++			op.dummy.dtr = true;
++			op.data.dtr = true;
++		} else {
++			/* Foresee FS35ND01G-S1F1: ordinary 1-1-4 cache read. */
++			op.addr.nbytes = 2;
++			op.addr.buswidth = 1;
++			op.dummy.nbytes = 1;
++			op.dummy.buswidth = 1;
++		}
++		break;
++	default:
++		/* This boot transport never accepts program, erase or write-enable. */
++		return -EOPNOTSUPP;
++	}
++	if (data_len) {
++		op.data.dir = SPI_MEM_DATA_IN;
++		op.data.nbytes = data_len;
++		op.data.buf.in = data;
++		op.data.buswidth = (cmd[0] == 0x6b || cmd[0] == 0xee) ? 4 : 1;
++	}
++	return sunxi_spif_exec_op(core, &op);
++}
++
++static ulong spif_nand_load_read(struct spl_load_info *load, ulong offset,
++				 ulong size, void *buf)
++{
++	return spinand_spl_read(load->priv, offset, size, buf) ? 0 : size;
++}
++
++static int spif_nand_feature(struct sunxi_spif *spif, u8 opcode, u8 *cfg)
++{
++	u8 cmd[] = { opcode, 0xb0, opcode == 0x1f ? *cfg : 0 };
++	return spif_nand_transfer(spif, cmd, opcode == 0x1f ? 3 : 2,
++				  opcode == 0x0f ? cfg : NULL,
++				  opcode == 0x0f ? 1 : 0);
++}
++
++static int spl_spif_nand_load_image(struct spl_image_info *spl_image,
++				    struct spl_boot_device *bootdev)
++{
++	struct sunxi_spif spif;
++	const u8 read_id[] = { 0x9f, 0 };
++	struct legacy_img_hdr *header =
++		spl_get_load_buffer(-sizeof(*header), sizeof(*header));
++	struct spinand_spl nand = {
++		.transfer = spif_nand_transfer,
++		.priv = &spif,
++		.page_size = CONFIG_SPL_SUNXI_SPI_NAND_PAGE_SIZE,
++		.page_count = CONFIG_SPL_SUNXI_SPI_NAND_PAGE_COUNT,
++		.pages_per_block = CONFIG_SPL_SUNXI_SPI_NAND_PAGES_PER_BLOCK,
++		.first_block = CONFIG_SPL_SUNXI_SPI_NAND_FIRST_BLOCK,
++		.block_count = CONFIG_SPL_SUNXI_SPI_NAND_BLOCK_COUNT,
++		.oob_size = CONFIG_SPL_SUNXI_SPI_NAND_OOB_SIZE,
++		.io_chunk = CONFIG_SPL_SUNXI_SPI_NAND_IO_CHUNK,
++		.cache_read_opcode = IS_ENABLED(CONFIG_SPL_SUNXI_SPIF_NAND_DTR) ?
++				     0xee : 0x6b,
++		.column_addr_bytes = 2,
++		.dummy_bytes = 1,
++		.ecc_mask = CONFIG_SPL_SUNXI_SPI_NAND_ECC_MASK,
++		.ecc_uncorrectable =
++			CONFIG_SPL_SUNXI_SPI_NAND_ECC_UNCORRECTABLE,
++	};
++	struct spl_load_info load;
++	u8 id[2], saved_cfg, cfg;
++	int ret, restore;
++
++	ret = board_sunxi_spif_init(NULL, &spif);
++	if (ret)
++		return ret;
++	ret = sunxi_spif_init(&spif);
++	if (ret)
++		return ret;
++	ret = spif_nand_transfer(&spif, read_id, sizeof(read_id), id,
++				 sizeof(id));
++	if (ret)
++		return ret;
++	/* Preserve the legacy override; geometry is supplied by defconfig.
++ if (id[0] != CONFIG_SPL_SUNXI_SPI_NAND_MFR ||
++     id[1] != CONFIG_SPL_SUNXI_SPI_NAND_DEVID)
++  return -ENODEV;
++ */
++	ret = spif_nand_feature(&spif, 0x0f, &saved_cfg);
++	if (ret)
++		return ret;
++	cfg = saved_cfg | BIT(0); /* Both supported parts require QE. */
++	ret = spif_nand_feature(&spif, 0x1f, &cfg);
++	if (ret)
++		goto restore_cfg;
++	spl_load_init(&load, spif_nand_load_read, &nand, 1);
++	ret = spinand_spl_read(&nand, CONFIG_SPL_SUNXI_SPI_NAND_IMAGE_OFFSET,
++			       sizeof(*header), header);
++	if (ret)
++		goto restore_cfg;
++	if (IS_ENABLED(CONFIG_SPL_LOAD_FIT) &&
++	    image_get_magic(header) == FDT_MAGIC) {
++		ret = spl_load_simple_fit(
++			spl_image, &load,
++			CONFIG_SPL_SUNXI_SPI_NAND_IMAGE_OFFSET, header);
++	} else {
++		if (image_get_magic(header) == IH_MAGIC &&
++		    image_get_comp(header) != IH_COMP_NONE) {
++			ret = -EOPNOTSUPP;
++			goto restore_cfg;
++		}
++		ret = spl_parse_image_header(spl_image, bootdev, header);
++		if (!ret)
++			ret = spinand_spl_read(
++				&nand, CONFIG_SPL_SUNXI_SPI_NAND_IMAGE_OFFSET,
++				spl_image->size, (void *)spl_image->load_addr);
++	}
++restore_cfg:
++	restore = spif_nand_feature(&spif, 0x1f, &saved_cfg);
++	return ret ? ret : restore;
++}
++
++SPL_LOAD_IMAGE_METHOD("sunxi SPIF NAND", 0, BOOT_DEVICE_SPI_NAND,
++		      spl_spif_nand_load_image);
+diff --git a/board/sunxi/spif.c b/board/sunxi/spif.c
+new file mode 100644
+--- /dev/null
++++ b/board/sunxi/spif.c
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* V851S/V553 SPL board setup; electrical settings mirror Linux SPIF DT. */
++#include <cpu_func.h>
++#include <malloc.h>
++#include <sunxi_spif.h>
++#include <asm/arch/clock.h>
++#include <asm/cache.h>
++#include <asm/global_data.h>
++#include <asm/gpio.h>
++#include <asm/io.h>
++#include <asm/system.h>
++#include <linux/errno.h>
++#include <sunxi_gpio.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++#define SPIF_BASE ((void *)0x04f00000)
++#define SPIF_CLK ((void *)(SUNXI_CCM_BASE + 0x950))
++#define SPIF_BGR ((void *)(SUNXI_CCM_BASE + 0x96c))
++
++static struct sunxi_spif_desc *desc;
++static void *bounce;
++
++#ifdef CONFIG_SPL_SUNXI_DCACHE
++/* CONFIG_SPL_BSS_START_ADDR places this table in initialized DRAM. */
++static u8 sunxi_spif_mmu_table[PGTABLE_SIZE] __aligned(16 * 1024);
++
++/*
++ * ARMv7's default MMU table makes non-DRAM sections execute-never. SPL runs
++ * from SRAM at 0x20000: map it executable and cacheable. The BSS
++ * section holding the translation table must stay uncached.
++ */
++void dram_bank_mmu_setup(int bank)
++{
++	unsigned int section, end;
++
++	if (bank)
++		return;
++
++	set_section_dcache(0, (enum dcache_option)(DCACHE_DEFAULT_OPTION &
++						   ~TTB_SECT_XN_MASK));
++	end = (PHYS_SDRAM_0 + gd->ram_size) >> MMU_SECTION_SHIFT;
++	for (section = PHYS_SDRAM_0 >> MMU_SECTION_SHIFT; section < end;
++	     section++)
++		set_section_dcache(section, DCACHE_DEFAULT_OPTION);
++	set_section_dcache((ulong)sunxi_spif_mmu_table >> MMU_SECTION_SHIFT,
++			   DCACHE_OFF);
++}
++
++static int sunxi_spif_enable_dcache(void)
++{
++	if (gd->ram_size < MMU_SECTION_SIZE ||
++	    (gd->ram_size & (MMU_SECTION_SIZE - 1)))
++		return -EINVAL;
++
++	gd->arch.tlb_addr = (ulong)sunxi_spif_mmu_table;
++	gd->arch.tlb_size = sizeof(sunxi_spif_mmu_table);
++	dcache_enable();
++	return 0;
++}
++
++/* Covers both SPL -> Linux and SPL -> U-Boot proper. */
++void spl_board_prepare_for_boot(void)
++{
++	dcache_disable();
++}
++#endif
++
++struct spif_clock_config {
++	unsigned long rate;
++	u32 value;
++};
++static struct spif_clock_config clocks[2];
++static u32 current_clock;
++
++/* Called only during board init; no PLL/divider search on the read path. */
++static int spif_calculate_clock(u32 parent, unsigned long requested, u32 *value)
++{
++	u32 best = 0;
++	unsigned int n, m;
++
++	for (n = 0; n < 4; n++) {
++		for (m = 1; m <= 16; m++) {
++			u32 div = m << n;
++			u32 hz = parent / div;
++			if (hz > best && DIV_ROUND_UP(parent, div) <= requested) {
++				best = hz;
++				*value = BIT(31) | BIT(24) | (n << 8) | (m - 1);
++			}
++		}
++	}
++	return best ? 0 : -ERANGE;
++}
++
++static int spif_select_clock(void *priv, unsigned long requested)
++{
++	unsigned int i;
++
++	if (!requested)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
++		if (clocks[i].rate != requested)
++			continue;
++		if (current_clock != clocks[i].value) {
++			writel(clocks[i].value, SPIF_CLK);
++			current_clock = clocks[i].value;
++		}
++		return 0;
++	}
++	return -EINVAL;
++}
++
++int board_sunxi_spif_init(struct udevice *dev, struct sunxi_spif *core)
++{
++	unsigned int i;
++	int ret;
++
++#ifdef CONFIG_SPL_SUNXI_DCACHE
++	ret = sunxi_spif_enable_dcache();
++	if (ret)
++		return ret;
++#endif
++	/* Keep hot descriptors outside the uncached MMU-table BSS section. */
++	if (!desc) {
++		desc = memalign(ARCH_DMA_MINALIGN, sizeof(*desc) * SUNXI_SPIF_MAX_DESCS);
++		if (!desc)
++			return -ENOMEM;
++	}
++	if (!bounce) {
++		bounce = memalign(ARCH_DMA_MINALIGN, SUNXI_SPIF_V1_MAX_DATA);
++		if (!bounce)
++			return -ENOMEM;
++	}
++	for (i = 0; i < 6; i++) {
++		sunxi_gpio_set_cfgpin(SUNXI_GPC(i), 2);
++		sunxi_gpio_set_pull(SUNXI_GPC(i),
++				    i == 1 || i == 4 || i == 5 ?
++					    SUNXI_GPIO_PULL_UP :
++					    SUNXI_GPIO_PULL_DISABLE);
++	}
++	/* Gate and reset only SPIF: SPI0 keeps its independent register bits. */
++	clrbits_le32(SPIF_BGR, BIT(20) | BIT(4));
++	setbits_le32(SPIF_BGR, BIT(4));
++	/* PERIPH0 600M exports the 400M source used by the SPIF clock mux. */
++	clocks[0].rate = CONFIG_SPL_SUNXI_SPIF_NAND_CLOCK_HZ;
++	ret = spif_calculate_clock(clock_get_pll6() / 3 * 2,
++				   clocks[0].rate, &clocks[0].value);
++	if (ret)
++		return ret;
++	if (IS_ENABLED(CONFIG_SPL_SUNXI_SPIF_NAND_DTR)) {
++		clocks[1].rate = 2 * clocks[0].rate;
++		ret = spif_calculate_clock(clock_get_pll6() / 3 * 2,
++					   clocks[1].rate, &clocks[1].value);
++		if (ret)
++			return ret;
++	}
++	/* Configure SDR once. Later callbacks only select prepared SDR/DTR values. */
++	current_clock = 0;
++	ret = spif_select_clock(NULL, clocks[0].rate);
++	if (ret)
++		return ret;
++	setbits_le32(SPIF_BGR, BIT(20));
++	*core = (struct sunxi_spif){
++		.base = SPIF_BASE,
++		.desc = desc,
++		.buffer = bounce,
++		.set_clock = spif_select_clock,
++		.max_frequency = CONFIG_SPL_SUNXI_SPIF_NAND_CLOCK_HZ,
++		.mode = CONFIG_SPL_SUNXI_SPIF_NAND_MODE,
++		.sample_mode = CONFIG_SPL_SUNXI_SPIF_NAND_SAMPLE_MODE,
++		.sample_delay = CONFIG_SPL_SUNXI_SPIF_NAND_SAMPLE_DELAY,
++		.sample_configured = true,
++	};
++	return 0;
++}
