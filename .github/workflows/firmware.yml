@@ -294,7 +294,6 @@ jobs:
 
   build:
     name: Build ${{ matrix.machine }}
-    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     needs: [source, image]
     environment: Release
     runs-on: ${{ vars.FIRMWARE_RUNNER || 'ubuntu-24.04' }}
