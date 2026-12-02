@@ -13,7 +13,7 @@ def _size(value):
 
 
 def partition(parts, flash_size, name):
-    """Return (offset, size) for the three contiguous modern NOR regions."""
+    """Return geometry for modern NOR or NAND with a reserved uboot region."""
     master, separator, entries = parts.partition(":")
     if not separator or not re.fullmatch(r"[A-Za-z0-9_.-]+", master):
         raise ValueError("Invalid MTD master")
@@ -21,12 +21,15 @@ def partition(parts, flash_size, name):
     result = {}
     offset = 0
     tokens = entries.split(",")
-    if len(tokens) != 3:
-        raise ValueError("Modern NOR requires boot0, kernel and persist")
-    for expected, token in zip(("boot0", "kernel", "persist"), tokens):
-        match = re.fullmatch(r"([^()]+)\((boot0|kernel|persist)\)", token)
+    names = ("boot0", "kernel", "persist")
+    if len(tokens) == 4:
+        names = ("boot0", "uboot", "kernel", "persist")
+    elif len(tokens) != 3:
+        raise ValueError("Modern MTD requires boot0, optional uboot, kernel and persist")
+    for expected, token in zip(names, tokens):
+        match = re.fullmatch(r"([^()]+)\((boot0|uboot|kernel|persist)\)", token)
         if not match or match[2] != expected:
-            raise ValueError("MTD partitions must be ordered boot0, kernel, persist")
+            raise ValueError(f"MTD partitions must be ordered {', '.join(names)}")
         raw = match[1]
         if raw == "-" and expected != "persist":
             raise ValueError("Only persist may consume the remaining flash")

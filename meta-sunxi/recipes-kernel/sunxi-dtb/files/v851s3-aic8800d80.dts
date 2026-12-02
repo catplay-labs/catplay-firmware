@@ -43,6 +43,7 @@
 	};
 
 	aliases {
+		spi0 = &spif;
 		serial0 = &uart0;
 		i2c3 = &i2c3;
 	};
@@ -136,33 +137,6 @@
 		spi-max-frequency = <100000000>;
 		spi-rx-bus-width = <4>;
 		spi-tx-bus-width = <4>;
-
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				label = "boot0";
-				reg = <0x00000000 0x00100000>;
-			};
-			partition@100000 {
-				label = "uboot";
-				reg = <0x00100000 0x00100000>;
-			};
-			partition@200000 {
-				label = "kernel";
-				reg = <0x00200000 0x00800000>;
-			};
-			partition@a00000 {
-				label = "rootfs";
-				reg = <0x00a00000 0x01000000>;
-			};
-			partition@1a00000 {
-				label = "persist";
-				reg = <0x01a00000 0x01000000>;
-			};
-		};
 	};
 };
 
@@ -177,33 +151,6 @@
 		spi-max-frequency = <100000000>;
 		spi-rx-bus-width = <4>;
 		spi-tx-bus-width = <4>;
-
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				label = "boot0";
-				reg = <0x00000000 0x00100000>;
-			};
-			partition@100000 {
-				label = "uboot";
-				reg = <0x00100000 0x00100000>;
-			};
-			partition@200000 {
-				label = "kernel";
-				reg = <0x00200000 0x00800000>;
-			};
-			partition@a00000 {
-				label = "rootfs";
-				reg = <0x00a00000 0x01000000>;
-			};
-			partition@1a00000 {
-				label = "persist";
-				reg = <0x01a00000 0x01000000>;
-			};
-		};
 	};
 };
 

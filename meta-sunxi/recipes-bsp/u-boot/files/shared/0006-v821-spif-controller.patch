@@ -74,7 +74,7 @@ diff --git a/drivers/spi/sunxi_spif.c b/drivers/spi/sunxi_spif.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/spi/sunxi_spif.c
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,213 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/* DM SPI-mem frontend for the shared linux-sunxi SPIF v2 engine. */
 +#include <clk.h>
@@ -126,7 +126,9 @@ new file mode 100644
 +
 +static int adjust_op_size(struct spi_slave *slave, struct spi_mem_op *op)
 +{
-+	op->data.nbytes = min_t(unsigned int, op->data.nbytes, SUNXI_SPIF_MAX_DATA);
++	struct sunxi_spif_priv *priv = dev_get_priv(slave->dev->parent);
++
++	sunxi_spif_adjust_op_size(&priv->core, op);
 +	return 0;
 +}
 +
@@ -219,7 +221,7 @@ new file mode 100644
 +	if (ret)
 +		goto disable_mod;
 +	core->desc = memalign(ARCH_DMA_MINALIGN,
-+			      ALIGN(sizeof(*core->desc), ARCH_DMA_MINALIGN));
++			      ALIGN(sizeof(*core->desc) * SUNXI_SPIF_MAX_DESCS, ARCH_DMA_MINALIGN));
 +	core->buffer = memalign(ARCH_DMA_MINALIGN, SUNXI_SPIF_MAX_DATA);
 +	if (!core->desc || !core->buffer) {
 +		ret = -ENOMEM;
@@ -290,7 +292,7 @@ diff --git a/drivers/spi/sunxi_spif_core.c b/drivers/spi/sunxi_spif_core.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/spi/sunxi_spif_core.c
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,596 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/* Port of linux-sunxi spi-sunxi-spif.c: SPIF v1/v2 descriptor engine.
 + * Polling replaces Linux IRQ completion; clock/reset ownership stays outside.
@@ -301,6 +303,7 @@ new file mode 100644
 +#include <asm/io.h>
 +#include <linux/bitfield.h>
 +#include <linux/iopoll.h>
++#include <linux/math64.h>
 +#include <linux/string.h>
 +#include <spi.h>
 +
@@ -391,7 +394,6 @@ new file mode 100644
 +#define SPIF_DESC_DATA_LEN_V1	GENMASK(15, 0)
 +#define SPIF_DESC_DATA_LEN_V2	GENMASK(16, 0)
 +
-+#define SPIF_MAX_DATA			4096
 +#define SPIF_V1_MIN_DMA_RX		8
 +#define SPIF_DEFAULT_MAX_FREQUENCY	25000000
 +#define SPIF_TIMEOUT_US			1000000
@@ -646,9 +648,9 @@ new file mode 100644
 +	command = FIELD_PREP(SPIF_TCS_DATA_WIDTH,
 +			     width(op->data.buswidth));
 +	desc->command |= command;
-+	/* Keep short v1 RX in the known-working eight-byte DMA path. */
++	/* V1 RX DMA requires whole words and at least eight bytes. */
 +	data_len = !is_v2(spif) && op->data.dir == SPI_MEM_DATA_IN ?
-+		max_t(size_t, op->data.nbytes, SPIF_V1_MIN_DMA_RX) :
++		max_t(size_t, ALIGN(op->data.nbytes, 4), SPIF_V1_MIN_DMA_RX) :
 +		op->data.nbytes;
 +	desc->data_len |= is_v2(spif) ?
 +		FIELD_PREP(SPIF_DESC_DATA_LEN_V2, data_len) :
@@ -661,6 +663,77 @@ new file mode 100644
 +	} else {
 +		desc->phase |= SPIF_PHASE_TX;
 +	}
++}
++
++static unsigned int spif_max_data(const struct sunxi_spif *spif)
++{
++	return is_v2(spif) ? SUNXI_SPIF_MAX_DATA : SUNXI_SPIF_V1_MAX_DATA;
++}
++
++/* Only NOR reads with cache-line aligned destinations may use a DMA list. */
++static bool spif_can_direct_chain(const struct sunxi_spif *spif,
++                                  const struct spi_mem_op *op)
++{
++	return op->data.dir == SPI_MEM_DATA_IN &&
++	       op->addr.nbytes >= 3 && op->addr.nbytes <= 4 &&
++	       IS_ALIGNED((ulong)op->data.buf.in, ARCH_DMA_MINALIGN);
++}
++
++void sunxi_spif_adjust_op_size(const struct sunxi_spif *spif,
++                              struct spi_mem_op *op)
++{
++	unsigned int limit = spif_max_data(spif);
++
++	if (spif_can_direct_chain(spif, op))
++		limit *= SUNXI_SPIF_MAX_DESCS;
++
++	op->data.nbytes = min_t(unsigned int, op->data.nbytes, limit);
++}
++
++static int sunxi_spif_build_chain(struct sunxi_spif *spif,
++                                  const struct spi_mem_op *op,
++                                  ulong data_dma, ulong tail_dma)
++{
++	struct spi_mem_op part = *op;
++	struct sunxi_spif core = *spif;
++	unsigned int count, remaining = op->data.nbytes, offset = 0, i;
++	unsigned int max_data = spif_max_data(spif);
++
++	if (op->data.nbytes > max_data * SUNXI_SPIF_MAX_DESCS)
++		return -E2BIG;
++	count = max_t(unsigned int, 1,
++		      DIV_ROUND_UP(op->data.nbytes, max_data));
++	for (i = 0; i < count; i++) {
++		core.desc = &spif->desc[i];
++		part.data.nbytes = min_t(unsigned int, remaining, max_data);
++		part.addr.val = op->addr.val + offset;
++		sunxi_spif_build_desc(&core, &part,
++				tail_dma && i + 1 == count ? tail_dma : data_dma + offset);
++		if (i + 1 < count) {
++			core.desc->control &= ~SPIF_DESC_LAST;
++			core.desc->next_desc = is_v2(spif) ?
++				(ulong)&spif->desc[i + 1] >> 2 : (ulong)&spif->desc[i + 1];
++		}
++		offset += part.data.nbytes;
++		remaining -= part.data.nbytes;
++	}
++	return count;
++}
++
++/* Allow wire time for the complete list, in addition to the error margin. */
++static unsigned int spif_timeout_us(const struct spi_mem_op *op,
++                                    unsigned long rate, bool dtr)
++{
++	u64 bit_rate = (u64)rate * max_t(unsigned int, op->data.buswidth, 1) *
++		       (dtr ? 2 : 1);
++	u64 wire_us;
++
++	if (!bit_rate)
++		return SPIF_TIMEOUT_US;
++	wire_us = div64_u64((u64)op->data.nbytes * 8000000ULL + bit_rate - 1,
++			   bit_rate);
++	/* time_after() requires a timeout shorter than half the timer range. */
++	return min_t(u64, SPIF_TIMEOUT_US + wire_us, 0x7fffffffU);
 +}
 +
 +/* A full aligned cache range belongs to the caller; bounce other buffers. */
@@ -686,11 +759,16 @@ new file mode 100644
 +	void *buf = rx ? op->data.buf.in : (void *)op->data.buf.out;
 +	void *dma = spif->buffer;
 +	bool direct = op->data.nbytes >= 8 && IS_ALIGNED((ulong)buf, 4);
-+	u32 val, status;
++	u32 val, status, dma_timeout;
 +	unsigned long rate;
-+	int ret;
++	int ret, ndescs;
++	unsigned int max_data = spif_max_data(spif);
++	bool chain = op->data.nbytes > max_data;
++	u32 direct_len = 0, tail_len = 0;
++	ulong tail_dma = 0;
 +
-+	if (op->data.nbytes > SUNXI_SPIF_MAX_DATA ||
++	if (op->data.nbytes > max_data * SUNXI_SPIF_MAX_DESCS ||
++	    (chain && !spif_can_direct_chain(spif, op)) ||
 +	    !sunxi_spif_supports_op(spif, op))
 +		return -EOPNOTSUPP;
 +	if (!is_v2(spif)) {
@@ -699,11 +777,24 @@ new file mode 100644
 +			return ret;
 +		op = &hwop;
 +		buf = rx ? op->data.buf.in : (void *)op->data.buf.out;
-+		direct = op->data.nbytes >= 8 && IS_ALIGNED((ulong)buf, 4);
++		direct = op->data.nbytes >= 8 && IS_ALIGNED((ulong)buf, 4) &&
++			 (!rx || IS_ALIGNED(op->data.nbytes, 4));
 +	}
 +	if (!CONFIG_IS_ENABLED(SYS_DCACHE_OFF))
 +		direct &= IS_ALIGNED((ulong)buf, ARCH_DMA_MINALIGN) &&
 +			  IS_ALIGNED(op->data.nbytes, ARCH_DMA_MINALIGN);
++	ndescs = max_t(unsigned int, 1,
++		      DIV_ROUND_UP(op->data.nbytes, max_data));
++	if (chain) {
++		direct = true;
++		direct_len = op->data.nbytes;
++		/* A partial last cache line is not owned by the DMA caller. */
++		if (!IS_ALIGNED(op->data.nbytes, ARCH_DMA_MINALIGN)) {
++			tail_len = op->data.nbytes - (ndescs - 1) * max_data;
++			direct_len -= tail_len;
++			tail_dma = (ulong)spif->buffer;
++		}
++	}
 +	if (direct)
 +		dma = buf;
 +	rate = op->max_freq ? min(op->max_freq, spif->max_frequency) :
@@ -721,10 +812,18 @@ new file mode 100644
 +	if (op->data.nbytes) {
 +		if (!rx && !direct)
 +			memcpy(dma, buf, op->data.nbytes);
++		if (chain) {
++			spif_cache_flush((ulong)dma, direct_len);
++			if (tail_dma)
++				spif_cache_flush(tail_dma, tail_len);
++		} else {
 +		spif_cache_flush((ulong)dma, !is_v2(spif) && rx ?
 +				 max_t(u32, op->data.nbytes, 8) : op->data.nbytes);
++		}
 +	}
-+	sunxi_spif_build_desc(spif, op, (ulong)dma);
++	ret = sunxi_spif_build_chain(spif, op, (ulong)dma, tail_dma);
++	if (ret < 0)
++		return ret;
 +	if (omit_cmd) {
 +		desc->phase &= ~SPIF_PHASE_CMD;
 +		desc->command &= ~SPIF_TCS_CMD_OPCODE;
@@ -747,14 +846,16 @@ new file mode 100644
 +		ret = readl_poll_timeout(spif->base + SPIF_GC_REG, val,
 +					!(val & SPIF_GC_NMODE_EN), SPIF_TIMEOUT_US);
 +	} else {
-+		spif_cache_flush((ulong)desc, sizeof(*desc));
++		spif_cache_flush((ulong)desc, sizeof(*desc) * ndescs);
 +		setbits_le32(spif->base + SPIF_GC_REG, SPIF_GC_CFG_MODE);
 +		/* Publish descriptor and TX data before starting the bus master. */
 +		mb();
 +		writel(is_v2(spif) ? (ulong)desc >> 2 : (ulong)desc, spif->base + SPIF_DSC_REG);
 +		writel(sizeof(*desc) << 4 | SPIF_DMA_START, spif->base + SPIF_DMA_CTL_REG);
++		dma_timeout = spif_timeout_us(op, rate, dtr);
 +		ret = readl_poll_timeout(spif->base + SPIF_INT_STA_REG, status,
-+				status & (SPIF_INT_DMA_DONE | SPIF_INT_ERRORS), SPIF_TIMEOUT_US);
++				status & (SPIF_INT_DMA_DONE | SPIF_INT_ERRORS),
++				dma_timeout);
 +		if (!ret && status & SPIF_INT_ERRORS)
 +			ret = -EIO;
 +		if (!ret && !rx)
@@ -762,10 +863,18 @@ new file mode 100644
 +					!(val & SPIF_GC_NMODE_EN), SPIF_TIMEOUT_US);
 +		mb();
 +		if (!ret && rx) {
++			if (chain) {
++				spif_cache_invalidate((ulong)dma, direct_len);
++				if (tail_dma) {
++					spif_cache_invalidate(tail_dma, tail_len);
++					memcpy((u8 *)buf + direct_len, (void *)tail_dma, tail_len);
++				}
++			} else {
 +			spif_cache_invalidate((ulong)dma, !is_v2(spif) ?
 +					      max_t(u32, op->data.nbytes, 8) : op->data.nbytes);
 +			if (!direct)
 +				memcpy(buf, dma, op->data.nbytes);
++			}
 +		}
 +	}
 +	clrbits_le32(spif->base + SPIF_GC_REG, SPIF_GC_DTR_EN);
@@ -784,7 +893,7 @@ diff --git a/include/sunxi_spif.h b/include/sunxi_spif.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sunxi_spif.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,48 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef __SUNXI_SPIF_H
 +#define __SUNXI_SPIF_H
@@ -792,7 +901,10 @@ new file mode 100644
 +#include <linux/types.h>
 +#include <spi-mem.h>
 +
-+#define SUNXI_SPIF_MAX_DATA 4096
++#define SUNXI_SPIF_V1_MAX_DATA 8192U
++#define SUNXI_SPIF_MAX_DATA 65472U
++#define SUNXI_SPIF_MAX_DESCS 128U
++#define SUNXI_SPIF_MAX_TRANSFER (SUNXI_SPIF_MAX_DATA * SUNXI_SPIF_MAX_DESCS)
 +#define SUNXI_SPIF_V1 0x00010000
 +#define SUNXI_SPIF_V2 0x00010002
 +
@@ -821,6 +933,8 @@ new file mode 100644
 +int sunxi_spif_init(struct sunxi_spif *spif);
 +bool sunxi_spif_supports_op(const struct sunxi_spif *spif,
 +			    const struct spi_mem_op *op);
++void sunxi_spif_adjust_op_size(const struct sunxi_spif *spif,
++			      struct spi_mem_op *op);
 +int sunxi_spif_exec_op(struct sunxi_spif *spif, const struct spi_mem_op *op);
 +struct udevice;
 +
