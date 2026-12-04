@@ -54,6 +54,7 @@ concurrency:
 jobs:
   source:
     name: Prepare sources and release metadata
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     environment: Release
     env:
@@ -198,6 +199,7 @@ jobs:
 
   image:
     name: Build shared BitBake image
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' }}
     runs-on: ubuntu-24.04
     environment: Release
     outputs:
@@ -518,7 +520,7 @@ jobs:
   cleanup:
     name: Remove intermediate workflow artifacts
     needs: [source, image, hashserv-merge, build, pack]
-    if: ${{ always() }}
+    if: ${{ github.repository == 'catplay-labs/catplay-firmware' && always() }}
     runs-on: ubuntu-24.04
     environment: Release
     permissions:
