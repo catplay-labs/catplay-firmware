@@ -3,7 +3,8 @@ Subject: [PATCH] mtd: spi-nor: allow independent SPL manufacturer selection
 DM and the tiny NOR core otherwise inherit the complete proper JEDEC table,
 which can cost several KiB in a constrained SPL. Add phase-specific options,
 defaulting to the existing proper selections, and use them for the table
-and tiny manufacturer helpers. Proper remains unchanged.
+and tiny manufacturer helpers. Add optional Boya BY25Q128
+support to both tables.
 
 Keep the SR1+SR2 quad-enable helper available for XTX and Zbit even when
 Winbond and Spansion are omitted from SPL. ZB25VQ128 (5e4018) uses SR2 bit 1,
@@ -14,7 +15,7 @@ Upstream-Status: Pending
 diff --git a/drivers/mtd/spi/Kconfig b/drivers/mtd/spi/Kconfig
 --- a/drivers/mtd/spi/Kconfig
 +++ b/drivers/mtd/spi/Kconfig
-@@ -1,0 +2,131 @@
+@@ -1,0 +2,138 @@
 +
 +menu "SPL SPI flash manufacturers"
 +	depends on SPL_SPI_FLASH_SUPPORT
@@ -22,6 +23,13 @@ diff --git a/drivers/mtd/spi/Kconfig b/drivers/mtd/spi/Kconfig
 +config SPL_SPI_FLASH_ATMEL
 +	bool "ATMEL support in SPL"
 +	default SPI_FLASH_ATMEL
++	help
++	  Include this manufacturer in the SPL JEDEC table. This can be
++	  disabled independently of U-Boot proper to reduce SPL size.
++
++config SPL_SPI_FLASH_BOYA
++	bool "Boya support in SPL"
++	default SPI_FLASH_BOYA
 +	help
 +	  Include this manufacturer in the SPL JEDEC table. This can be
 +	  disabled independently of U-Boot proper to reduce SPL size.
@@ -146,64 +154,74 @@ diff --git a/drivers/mtd/spi/Kconfig b/drivers/mtd/spi/Kconfig
 +	  disabled independently of U-Boot proper to reduce SPL size.
 +
 +endmenu
+@@ -159,0 +298,5 @@
++config SPI_FLASH_BOYA
++	bool "Boya SPI flash support"
++	help
++	  Add support for Boya BY25Q128 SPI flash.
++
 diff --git a/drivers/mtd/spi/spi-nor-ids.c b/drivers/mtd/spi/spi-nor-ids.c
 --- a/drivers/mtd/spi/spi-nor-ids.c
 +++ b/drivers/mtd/spi/spi-nor-ids.c
 @@ -65 +65 @@
 -#ifdef CONFIG_SPI_FLASH_ATMEL		/* ATMEL */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_ATMEL)		/* ATMEL */
-@@ -80 +80 @@
+@@ -80 +80,5 @@
 -#ifdef CONFIG_SPI_FLASH_DOSILICON
++#if SPI_NOR_IS_ENABLED(SPI_FLASH_BOYA)
++	{ INFO("by25q128", 0x684018, 0, 64 * 1024, 256,
++		    SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
++#endif
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_DOSILICON)
-@@ -93 +93 @@
+@@ -93 +97 @@
 -#ifdef CONFIG_SPI_FLASH_EON		/* EON */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_EON)		/* EON */
-@@ -102 +102 @@
+@@ -102 +106 @@
 -#ifdef CONFIG_SPI_FRAM_FUJITSU
 +#if SPI_NOR_IS_ENABLED(SPI_FRAM_FUJITSU)
-@@ -115 +115 @@
+@@ -115 +119 @@
 -#ifdef CONFIG_SPI_FLASH_GIGADEVICE	/* GIGADEVICE */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_GIGADEVICE)	/* GIGADEVICE */
-@@ -242 +242 @@
+@@ -242 +246 @@
 -#ifdef CONFIG_SPI_FLASH_ISSI		/* ISSI */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_ISSI)		/* ISSI */
-@@ -312 +312 @@
+@@ -312 +316 @@
 -#ifdef CONFIG_SPI_FLASH_MACRONIX	/* MACRONIX */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_MACRONIX)	/* MACRONIX */
-@@ -363 +363 @@
+@@ -363 +367 @@
 -#ifdef CONFIG_SPI_FLASH_PUYA
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_PUYA)
-@@ -410 +410 @@
+@@ -410 +414 @@
 -#ifdef CONFIG_SPI_FLASH_SILICONKAISER
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_SILICONKAISER)
-@@ -414 +414 @@
+@@ -414 +418 @@
 -#ifdef CONFIG_SPI_FLASH_STMICRO		/* STMICRO */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_STMICRO)		/* STMICRO */
-@@ -440 +440 @@
+@@ -440 +444 @@
 -#ifdef CONFIG_SPI_FLASH_MT35XU
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_MT35XU)
-@@ -451 +451 @@
+@@ -451 +455 @@
 -#ifdef CONFIG_SPI_FLASH_SPANSION	/* SPANSION */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_SPANSION)	/* SPANSION */
-@@ -501 +501 @@
+@@ -501 +505 @@
 -#ifdef CONFIG_SPI_FLASH_S28HX_T
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_S28HX_T)
-@@ -512 +512 @@
+@@ -512 +516 @@
 -#ifdef CONFIG_SPI_FLASH_SST		/* SST */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_SST)		/* SST */
-@@ -532 +532 @@
+@@ -532 +536 @@
 -#ifdef CONFIG_SPI_FLASH_STMICRO		/* STMICRO */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_STMICRO)		/* STMICRO */
-@@ -546 +546 @@
+@@ -546 +550 @@
 -#ifdef CONFIG_SPI_FLASH_WINBOND		/* WINBOND */
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_WINBOND)		/* WINBOND */
-@@ -678 +678 @@
+@@ -678 +682 @@
 -#ifdef CONFIG_SPI_FLASH_XMC
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_XMC)
-@@ -691 +691 @@
+@@ -691 +695 @@
 -#ifdef CONFIG_SPI_FLASH_XTX
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_XTX)
-@@ -731 +731 @@
+@@ -731 +735 @@
 -#ifdef CONFIG_SPI_FLASH_ZBIT
 +#if SPI_NOR_IS_ENABLED(SPI_FLASH_ZBIT)
 diff --git a/drivers/mtd/spi/spi-nor-tiny.c b/drivers/mtd/spi/spi-nor-tiny.c
