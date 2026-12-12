@@ -44,5 +44,9 @@ RUSTFLAGS:append:riscv32 = " -C link-arg=-Wl,-Bstatic,-latomic,-Bdynamic"
 INHIBIT_PACKAGE_STRIP = "${CATPLAY_DEBUG_SYMBOLS}"
 inherit c2a-rust-app
 
+# Stable rustc uses the OE ARM tune for codegen but hides v5te and neon
+# from cfg(target_feature). Revisit once both ARM cfgs are stable.
+export RUSTC_BOOTSTRAP = "1"
+
 require catplay-svc.inc
 require ffmpeg-hack.inc
