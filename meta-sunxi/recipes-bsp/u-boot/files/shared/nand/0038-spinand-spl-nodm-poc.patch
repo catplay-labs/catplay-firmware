@@ -42,7 +42,7 @@ diff --git a/drivers/mtd/nand/spi/Kconfig b/drivers/mtd/nand/spi/Kconfig
 index 1124dada95..ac3b11aeae 100644
 --- a/drivers/mtd/nand/spi/Kconfig
 +++ b/drivers/mtd/nand/spi/Kconfig
-@@ -6,3 +6,13 @@ menuconfig MTD_SPI_NAND
+@@ -6,3 +6,24 @@ menuconfig MTD_SPI_NAND
  	select SPI_MEM
  	help
  	  This is the framework for the SPI NAND device drivers.
@@ -56,6 +56,17 @@ index 1124dada95..ac3b11aeae 100644
 +	  No DM_SPI, DM_MTD or SPI_MEM is required.
 +	  This option does not add an SPL image loader or initialize a SPI
 +	  controller. The full SPI NAND driver remains used by U-Boot proper.
++
++config TPL_MTD_SPI_NAND
++	bool "Read-only SPI NAND support in TPL without driver model"
++	depends on TPL && !TPL_DM_SPI
++	help
++	  Build the small SPI NAND page reader in the TPL phase (ChatGPT
++	  Review #26 F2.2: a thin NAND-aware TPL loads the SPL uImage from
++	  NAND). Same reader as SPL_MTD_SPI_NAND; the board supplies a
++	  command/data transfer callback, chip geometry and ECC status mask.
++	  No DM_SPI, DM_MTD or SPI_MEM is required. Does not add an image
++	  loader or initialize a SPI controller.
 diff --git a/drivers/mtd/nand/spi/Makefile b/drivers/mtd/nand/spi/Makefile
 index a7a0b2cb4b..15c15688d3 100644
 --- a/drivers/mtd/nand/spi/Makefile

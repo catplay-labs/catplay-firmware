@@ -161,7 +161,7 @@ index 724cdd62..ff937e61 100644
  config ADI_SPI3
  	bool "Enable ADI SPI Driver"
  	depends on ARCH_SC5XX
-@@ -731,3 +736,7 @@ config SYNQUACER_SPI
+@@ -731,3 +736,11 @@ config SYNQUACER_SPI
  	  embedding this HS-SPI IP core.
  
  endif # menu "SPI Support"
@@ -169,6 +169,10 @@ index 724cdd62..ff937e61 100644
 +config TPL_SPI_INGENIC_SFC
 +	bool "Ingenic X1600 non-DM SFC in TPL"
 +	depends on SOC_X1600 && TPL
++
++config SPL_SPI_INGENIC_SFC
++	bool "Ingenic X1600 non-DM SFC in SPL"
++	depends on SOC_X1600 && SPL
 diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
 index d64f693d..0c49337d 100644
 --- a/drivers/spi/Makefile
