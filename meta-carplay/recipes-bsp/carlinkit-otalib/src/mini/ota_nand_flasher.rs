@@ -57,6 +57,9 @@ pub struct FlashOptions {
 #[derive(Clone, Copy, Debug)]
 pub enum Boot0Platform {
     V851s,
+    /// Carlinkit Mini Ultra (Ingenic X1600, SPI-NAND). Single ROM-loaded copy at
+    /// physical page 0; no A/B bootloader redundancy (ChatGPT Review #34).
+    X1600,
 }
 
 impl Boot0Platform {
@@ -64,14 +67,19 @@ impl Boot0Platform {
         let fd = SmallFd::open_readonly("/proc/device-tree/compatible").ok()?;
         let mut compatible = [0u8; 512];
         let n = fd.read(&mut compatible).ok()?;
-        if compatible[..n]
+        let blob = &compatible[..n];
+        if blob
             .windows(b"catplay,v851s3-aic8800d80".len())
             .any(|item| item == b"catplay,v851s3-aic8800d80")
         {
-            Some(Self::V851s)
-        } else {
-            None
+            return Some(Self::V851s);
         }
+        // Carlinkit Mini Ultra reports "carlinkit,mini-ultra ingenic,x1600".
+        // Match the X1600 SoC identity so the single-copy boot0 policy applies.
+        if blob.windows(b"ingenic,x1600".len()).any(|item| item == b"ingenic,x1600") {
+            return Some(Self::X1600);
+        }
+        None
     }
 }
 
@@ -101,6 +109,24 @@ const V851S_BOOT0: [Boot0Slot; 8] = [
     Boot0Slot::new(384, 64),
     Boot0Slot::new(448, 64),
 ];
+
+// X1600 (Carlinkit Mini Ultra): the stock boot0 is a SINGLE copy at physical
+// page 0 of eraseblock 0 (ChatGPT Review #34 / F1-offline-stock-boot0-decoded:
+// the BootROM header signature appears exactly once in the 128 MiB dump). One
+// slot, 64-page (131072 B = one eraseblock) capacity. The BootROM NAND
+// boot-copy search algorithm is not fully documented; reproduce the known
+// stock single-copy placement rather than invent a redundancy policy.
+const X1600_BOOT0: [Boot0Slot; 1] = [
+    Boot0Slot::new(0, 64),
+];
+
+// X1600 boot0 image size contract. The 36 KiB boot-cache region holds only the
+// ROM-loaded initial stage (TPL); the bundle also carries an independently
+// loaded SPL uImage, so the bundle may exceed 36 KiB. Cap the bundle at one
+// eraseblock (131072 B) so it cannot overlap the next slot and stays within
+// the single physical eraseblock the ROM loads from. This is an X1600-specific
+// limit, NOT the V851S eGON 0x1e000 restriction.
+const X1600_BOOT0_MAX: usize = 131072;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashError {
@@ -197,8 +223,13 @@ pub fn flash_ota(package: &[u8], options: FlashOptions) -> Result<(), FlashError
         targets.push(target);
     }
 
-    // Activate a NOR boot image after all other sections have been verified.
-    targets.sort_by_key(|target| target.image.ty == "boot0" && !target.mtd.is_nand());
+    // Activate the boot image LAST, after all other sections (kernel, persist)
+    // are installed and verified. This applies to BOTH NOR and NAND boot0: the
+    // bootloader is the final activation step, so a kernel/persist failure never
+    // leaves a half-updated boot0 (ChatGPT Review #34 ordering requirement).
+    // sort_by_key is stable: non-boot0 sections keep package order, boot0 moves
+    // to the end.
+    targets.sort_by_key(|target| target.image.ty == "boot0");
     for target in &targets {
         println!("OTA: writing {}", target.image.ty);
         if target.image.ty == "boot0" && target.mtd.is_nand() {
@@ -453,6 +484,7 @@ fn linear_blocks(
 fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(), FlashError> {
     let slots = match platform {
         Boot0Platform::V851s => &V851S_BOOT0[..],
+        Boot0Platform::X1600 => &X1600_BOOT0[..],
     };
     let page = target.mtd.info.writesize;
     let erase = target.mtd.info.erasesize;
@@ -460,11 +492,17 @@ fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(),
     if target.mtd.flash_offset != 0 {
         return Err(FlashError::Geometry);
     }
-    if platform_is_v851s(platform) && page != 2048 {
+    if (platform_is_v851s(platform) || platform_is_x1600(platform)) && page != 2048 {
         return Err(FlashError::Geometry);
     }
+    // X1600: single-copy bundle must fit one eraseblock (X1600-specific contract,
+    // not the V851S eGON limit). Protects against slot overlap and the ROM's
+    // single-eraseblock load location.
+    if platform_is_x1600(platform) && target.image.data.len() > X1600_BOOT0_MAX {
+        return Err(FlashError::ImageTooLarge);
+    }
     // eGON length limit from the V851S ROM; also protects against slot overlap.
-    if target.image.data.len() > 0x1e000 {
+    if platform_is_v851s(platform) && target.image.data.len() > 0x1e000 {
         return Err(FlashError::ImageTooLarge);
     }
     for slot in slots {
@@ -498,6 +536,10 @@ fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(),
 
 fn platform_is_v851s(platform: Boot0Platform) -> bool {
     matches!(platform, Boot0Platform::V851s)
+}
+
+fn platform_is_x1600(platform: Boot0Platform) -> bool {
+    matches!(platform, Boot0Platform::X1600)
 }
 
 fn write_linear(target: &Target<'_>) -> Result<(), FlashError> {
@@ -555,6 +597,13 @@ fn write_boot0(target: &Target<'_>) -> Result<(), FlashError> {
         target.mtd.erase(block)?;
         for &start in &target.slots[first..slot_index] {
             target.mtd.write_and_verify(start, target.image.data)?;
+        }
+        // Full-eraseblock verification (ChatGPT Review #34): write_and_verify
+        // checks each programmed page individually, but re-compare the ENTIRE
+        // eraseblock here so the image, final-page padding, and erased data
+        // pages are all confirmed against the expected layout before activation.
+        if !target.mtd.block_matches(block, &expected) {
+            return Err(FlashError::Verify);
         }
         programmed += 1;
     }
@@ -720,6 +769,77 @@ mod tests {
             ]
         );
         assert_eq!(offsets[0] / 0x40000, offsets[1] / 0x40000);
+    }
+
+    #[test]
+    fn x1600_boot0_is_a_single_slot_at_page_zero() {
+        // One slot, physical page 0, 64-page (one eraseblock) capacity.
+        assert_eq!(X1600_BOOT0.len(), 1);
+        assert_eq!(X1600_BOOT0[0].start_page, 0);
+        assert_eq!(X1600_BOOT0[0].length_pages, 64);
+        assert_eq!(X1600_BOOT0[0].start_page * 2048, 0);
+        assert_eq!(X1600_BOOT0[0].length_pages * 2048, 131072);
+        assert!(platform_is_x1600(Boot0Platform::X1600));
+        assert!(!platform_is_v851s(Boot0Platform::X1600));
+    }
+
+    #[test]
+    fn x1600_boot0_rejects_oversized_bundle_and_wrong_page() {
+        let path = std::env::temp_dir().join(alloc::format!("c2a-x1600-{}", std::process::id()));
+        std::fs::write(&path, [0xff; 262144]).unwrap();
+        let image = [0u8; 1024];
+        let mut target = Target {
+            image: OtaImageSection {
+                ty: "boot0",
+                name: "boot0",
+                size: 1024,
+                md5: "",
+                crc: 0,
+                offset: 0,
+                data: &image,
+                crc_fail: false,
+                md5_fail: false,
+            },
+            mtd: MtdDevice {
+                fd: SmallFd::open(path.to_str().unwrap()).unwrap(),
+                info: MtdInfo {
+                    kind: MTD_NANDFLASH,
+                    size: 131072,
+                    erasesize: 131072,
+                    writesize: 2048,
+                    oobsize: 128,
+                    ..Default::default()
+                },
+                flash_offset: 0,
+            },
+            blocks: Vec::new(),
+            slots: Vec::new(),
+        };
+        // Valid X1600 boot0: single good slot at page 0, image fits one eraseblock.
+        prepare_target(
+            &mut target,
+            FlashOptions {
+                boot0: Some(Boot0Platform::X1600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target.slots, [0]);
+        // Bundle larger than one eraseblock is rejected (X1600-specific limit).
+        let big = [0u8; X1600_BOOT0_MAX + 1];
+        target.image.data = &big;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::ImageTooLarge)
+        );
+        // Wrong page size (not 2048) is rejected for X1600.
+        target.image.data = &image;
+        target.mtd.info.writesize = 512;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::Geometry)
+        );
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn nor_boot0_is_linear_without_platform_slots_or_badblock_queries() {
