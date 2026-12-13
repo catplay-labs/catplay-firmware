@@ -359,18 +359,16 @@
 	status = "okay";
 
 	nand@0 {
-		// compatible = "spi-nand";
-		compatible = "jedec,spi-nor";
+		/* Mainline SPI-NAND. The chip is a GigaDevice clone (JEDEC 0xD8:0x91,
+		   GD5F1GM7UExxG) already supported by drivers/mtd/nand/spi/gigadevice.c
+		   (gigadevice_spinand_clone_manufacturer). It uses ON-DIE ECC, so no
+		   nand-ecc-mode / software-ECC property is needed here. Conservative
+		   diagnostic settings: 10 MHz, single-bit bus (raise after validation). */
+		compatible = "spi-nand";
 		reg = <0>;
-		// spi-max-frequency = <50000000>;
-		spi-max-frequency = <70000000>;
-        spi-rx-bus-width = <4>;
-        spi-tx-bus-width = <1>;
-
-		/* Ingenic SFC NAND */
-		nand-ecc-mode = "hw";
-		nand-on-flash-bbt;
-
+		spi-max-frequency = <10000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
 	};
 };
 

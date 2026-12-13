@@ -153,6 +153,7 @@ SRC_URI:append = " \
 "
 
 SRC_URI:append:x1600-aic8800d80 = " file://x1600-aic8800d80_defconfig"
+SRC_URI:append:x1600-aic8800d80-nand = " file://x1600-aic8800d80-nand_defconfig"
 
 # Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"
