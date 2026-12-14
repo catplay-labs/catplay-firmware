@@ -13,6 +13,10 @@ GigaDevice GD5F1GM7 (0xd8:0x91): 128 MiB, 128 KiB eraseblock, 64 pages/block,
 2048 B page + 64 B OOB = 2112 B page+OOB.
   geometry[0] = pages_per_block // 32 = 64 // 32 = 2
   geometry[1] = (page + oob) // 1024    = 2112 // 1024 = 2
+NOTE (ChatGPT #45): the SPI-NAND subsystem reports 128 B OOB (page+OOB = 2176);
+the stock boot0 header matched the 64 B figure. Both encode to the same
+geometry byte (floor(2112/1024) = floor(2176/1024) = 2), so the framing is
+identical either way — documentation discrepancy only, no image change.
 """
 import argparse
 from pathlib import Path
