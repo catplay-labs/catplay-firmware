@@ -504,7 +504,7 @@ new file mode 100644
 +	*hz = last_hz; *dma = dma_reads; *pio = pio_ops;
 +}
 +
-+/* No production boot path calls this operation. One shared deadline includes
++/* One shared deadline covers the entire recovery erase sequence including
 + * reset, pinctrl, clock latch, WREN, erase and every status transaction.
 + */
 +int ak3918_sfc_erase_boot0(void)

@@ -51,13 +51,9 @@ do_configure:ak3918av130-aic8800d80() {
         "${B}/.config" "${UNPACKDIR}/anyka/ak3918av130_ram_defconfig"
     oe_runmake -C "${S}" O="${B}" olddefconfig
 
-    printf '%s\n' 'CONFIG_ANYKA_WIPE_BOOT0_TEST=y' > "${B}/anyka-wipe.config"
-    for variant in nor staging wipe-test; do
+    for variant in nor staging; do
         output="${B}/$variant"
         oe_runmake -C "${S}" O="$output" ${UBOOT_MACHINE}
-        if [ "$variant" = wipe-test ]; then
-            "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" "$output/.config" "${B}/anyka-wipe.config"
-        fi
         # Derive all NOR/staging limits from the same layout used by Linux
         # mtdparts and the c2aflash image composer.
         printf '%s\n' \
@@ -74,7 +70,7 @@ do_configure:ak3918av130-aic8800d80() {
 do_compile:ak3918av130-aic8800d80() {
     unset LDFLAGS CFLAGS CPPFLAGS
     oe_runmake -C "${S}" O="${B}" u-boot.bin u-boot-initial-env
-    for variant in nor staging wipe-test; do
+    for variant in nor staging; do
         oe_runmake -C "${S}" O="${B}/$variant" spl/u-boot-spl.bin
         test "$(stat -c %s "${B}/$variant/spl/u-boot-spl.bin")" -le ${@int(d.getVar("C2A_MTD_BOOT0_SIZE_BYTES")) - 0x200}
     done
@@ -111,7 +107,7 @@ do_deploy:append:ak3918av130-aic8800d80() {
     install -Dm0644 "${B}/.config" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.config"
     install -Dm0644 "${B}/u-boot" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.elf"
     install -Dm0644 "${B}/u-boot.map" "${DEPLOYDIR}/${MACHINE}-u-boot-proper.map"
-    for variant in nor staging wipe-test; do
+    for variant in nor staging; do
         label="$variant-spl"
         [ "$variant" != nor ] || label=spl
         install -Dm0644 "${B}/$variant/spl/u-boot-spl.bin" "${DEPLOYDIR}/${MACHINE}-u-boot-$label.bin"

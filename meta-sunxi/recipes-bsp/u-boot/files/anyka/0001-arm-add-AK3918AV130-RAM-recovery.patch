@@ -37,9 +37,9 @@ new file mode 100644
 @@ -0,0 +1,13 @@
 +if ARCH_AK3918
 +
-+config ANYKA_WIPE_BOOT0_TEST
-+	bool "RAM-only one-shot boot0 erase test (NEVER production)"
-+	depends on SPL
++config ANYKA_RECOVER_VIA_BOOT0_WIPE
++	bool "Erase boot0 after SPI boot failure to enter BootROM recovery"
++	depends on SPL_SPI_LOAD
 +
 +config SYS_VENDOR
 +	default "anyka"
@@ -241,7 +241,7 @@ diff --git a/board/anyka/ak3918av130/spl.c b/board/anyka/ak3918av130/spl.c
 new file mode 100644
 --- /dev/null
 +++ b/board/anyka/ak3918av130/spl.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,112 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +#include <asm/cache.h>
 +#include <asm/io.h>
@@ -265,9 +265,19 @@ new file mode 100644
 +	dram_init_banksize();
 +	if (spl_early_init())
 +		hang();
-+	if (IS_ENABLED(CONFIG_ANYKA_WIPE_BOOT0_TEST) && ak3918_wipe_boot0())
-+		hang();
 +}
++
++#ifdef CONFIG_ANYKA_RECOVER_VIA_BOOT0_WIPE
++/* The SPI loader has priority 1. Only a failed load reaches this fallback. */
++static int ak3918_recover(struct spl_image_info *image,
++			  struct spl_boot_device *bootdev)
++{
++	/* Invalidate the ROM header for the next reset. No image was loaded. */
++	ak3918_wipe_boot0();
++	hang();
++}
++SPL_LOAD_IMAGE_METHOD("BootROM recovery", 9, BOOT_DEVICE_SPI, ak3918_recover);
++#endif
 +
 +/* The generic bank hook waits for relocation. SPL already knows its DRAM. */
 +void dram_bank_mmu_setup(int bank)
