@@ -319,5 +319,5 @@ new file mode 100644
 +.org AK_BOOT_HEADER_SIZE
 +.Lpayload:
 +.incbin "spl/u-boot-spl.bin"
-+.balign 4, 0
++.balign 512, 0xff
 +.Lend:
