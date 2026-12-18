@@ -29,6 +29,7 @@ SRC_URI:append:ak3918av130-aic8800d80 = " \
     file://shared/0043-spl-fit-verify-image-hashes.patch \
     file://shared/nor/0060-spi-nor-spl-manufacturers.patch \
     file://anyka/0003-arm-anyka-add-BootROM-recovery-and-NOR-sources.patch \
+    file://anyka/ak3918av130_defconfig \
     file://anyka/ak3918av130_ram_defconfig \
 "
 SRCREV:ak3918av130-aic8800d80 = "${C2A_UBOOT_SRCREV}"
@@ -41,24 +42,21 @@ python do_patch:append:ak3918av130-aic8800d80() {
     import shutil
     unpack = Path(d.getVar("UNPACKDIR")) / "anyka"
     source = Path(d.getVar("S"))
-    shutil.copyfile(unpack / "ak3918av130_ram_defconfig", source / "configs/ak3918av130_ram_defconfig")
+    shutil.copyfile(unpack / "ak3918av130_defconfig", source / "configs/ak3918av130_defconfig")
 }
 
 do_configure:ak3918av130-aic8800d80() {
-    oe_runmake -C "${S}" O="${B}" ak3918av130_ram_defconfig
+    install -Dm0644 "${S}/configs/${UBOOT_MACHINE}" "${B}/.config"
+    "${S}/scripts/kconfig/merge_config.sh" -m -O "${B}" \
+        "${B}/.config" "${UNPACKDIR}/anyka/ak3918av130_ram_defconfig"
+    oe_runmake -C "${S}" O="${B}" olddefconfig
+
     printf '%s\n' 'CONFIG_ANYKA_WIPE_BOOT0_TEST=y' > "${B}/anyka-wipe.config"
     for variant in nor staging wipe-test; do
         output="${B}/$variant"
-        install -Dm0644 "${B}/.config" "$output/.config"
-        "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" \
-            "$output/.config" "${S}/board/anyka/ak3918av130/anyka-spl.config"
-        case "$variant" in
-            staging) overlay="" ;;
-            wipe-test) overlay="${B}/anyka-wipe.config" ;;
-            nor) overlay="" ;;
-        esac
-        if [ -n "$overlay" ]; then
-            "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" "$output/.config" "$overlay"
+        oe_runmake -C "${S}" O="$output" ${UBOOT_MACHINE}
+        if [ "$variant" = wipe-test ]; then
+            "${S}/scripts/kconfig/merge_config.sh" -m -O "$output" "$output/.config" "${B}/anyka-wipe.config"
         fi
         # Derive all NOR/staging limits from the same layout used by Linux
         # mtdparts and the c2aflash image composer.
