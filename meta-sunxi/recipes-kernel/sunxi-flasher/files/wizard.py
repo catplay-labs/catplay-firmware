@@ -24,6 +24,7 @@ from pathlib import Path
 PRESETS = {
     "wooboobox": "192.168.1.101",
     "carlinkit": "192.168.50.100",
+    "carlinkit6238": "192.168.50.100",
 }
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -29,6 +29,7 @@ class Preset:
 
 PRESETS = {
     "carlinkit": Preset(name="carlinkit", ly="ly5190", ip="192.168.50.100"),
+    "carlinkit6238": Preset(name="carlinkit6238", ly="ly6238", ip="192.168.50.100"),
     "wooboobox": Preset(name="wooboobox", ly="ly5166", ip="192.168.1.101"),
     "ekiy": Preset(name="ekiy", ly="ly5101", ip="192.168.1.101"),
 }
