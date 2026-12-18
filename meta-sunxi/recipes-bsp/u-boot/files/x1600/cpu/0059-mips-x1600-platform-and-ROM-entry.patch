@@ -117,19 +117,27 @@ new file mode 100644
 index 00000000..17a975d0
 --- /dev/null
 +++ b/arch/mips/mach-jz47xx/x1600/Makefile
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,22 @@
 +# SPDX-License-Identifier: GPL-2.0+
 +extra-$(CONFIG_XPL_BUILD) += start.o
 +obj-y += rom-return.o recovery.o fel-guard.o
 +ifdef CONFIG_TPL_BUILD
 +obj-y += tpl.o
 +obj-$(CONFIG_X1600_TPL_FLASH) += tpl-flash.o
++obj-$(CONFIG_X1600_TPL_NAND) += tpl-nand.o
++obj-$(CONFIG_X1600_TPL_NAND) += x1600-tpl-uimage.o
++obj-$(CONFIG_X1600_TPL_NAND_BOOT) += tpl-nand-boot.o
++obj-$(CONFIG_X1600_SPINAND_BACKEND) += x1600-spinand.o
 +else
 +obj-$(CONFIG_SPL_BUILD) += spl.o
 +obj-$(CONFIG_SPL_OS_BOOT) += flash-linux.o
++ifdef CONFIG_SPL_BUILD
++obj-$(CONFIG_X1600_SPINAND_BACKEND) += x1600-spinand.o
++obj-$(CONFIG_X1600_SPL_NAND) += x1600-spl-nand.o
++endif
 +endif
 +
-+ifneq ($(CONFIG_SPI_INGENIC_SFC)$(CONFIG_TPL_SPI_INGENIC_SFC),)
++ifneq ($(CONFIG_SPI_INGENIC_SFC)$(CONFIG_TPL_SPI_INGENIC_SFC)$(CONFIG_SPL_SPI_INGENIC_SFC),)
 +obj-y += sfc.o
 +endif
 diff --git a/arch/mips/mach-jz47xx/x1600/fel-guard.c b/arch/mips/mach-jz47xx/x1600/fel-guard.c
@@ -242,7 +250,7 @@ index 00000000..e70b2e56
 +	addiu sp, sp, -32
 +	jal x1600_tpl_main
 +	 nop
-+#ifdef CONFIG_X1600_TPL_FLASH
++#if defined(CONFIG_X1600_TPL_FLASH) || defined(CONFIG_X1600_TPL_NAND)
 +	/* DDR is ready; use the DRAM stack for the standard TPL framework. */
 +	li sp, CONFIG_CUSTOM_SYS_INIT_SP_ADDR - 32
 +	move a0, zero

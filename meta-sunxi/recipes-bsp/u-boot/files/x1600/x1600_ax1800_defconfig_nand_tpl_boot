@@ -1,0 +1,23 @@
+# F2.4 PRODUCTION autonomous NAND-resident SPL boot (ChatGPT Review #35/#36):
+# the autonomous first stage the X1600 BootROM loads from SFC NAND. After DDR
+# init it initialises the SFC + NAND geometry and enters board_init_r(); the
+# framework dispatches the registered physical-NAND loader, which reads +
+# verifies the SPL uImage from boot0@0x5000 (architecture B) and returns 0 so
+# the framework jump_to_image()s to the SPL, which loads the Linux FIT and boots
+# Linux. NO clean-ROM return, NO host dependency (unlike the diagnostic
+# variants). READ-ONLY with respect to storage; production, opt-in; never writes
+# or erases NAND. Isolated variant; no production/recovery/NOR/baseline sets it.
+#
+# X1600_TPL_NAND_BOOT selects X1600_TPL_NAND + backend + TPL-phase reader through
+# Kconfig (the shared SPL-uImage loader is built under X1600_TPL_NAND;
+# spl_boot_device()=NAND comes from the shared tpl-nand.c).
+# X1600_TPL_FLASH MUST be disabled because both NOR and NAND paths define
+# spl_boot_device(); this mirrors the nand-tpl / nand-tpl-diag /
+# nand-tpl-img-test / nand-tpl-handoff-test / nand-tpl-framework-test /
+# nand-tpl-physical-test fragments.
+CONFIG_X1600_TPL_NAND_BOOT=y
+# CONFIG_X1600_TPL_FLASH is not set
+# CONFIG_TPL_DM_SPI is not set
+# CONFIG_TPL_SPI is not set
+# The shared loader needs toolchain libgcc's complete 64-bit helpers.
+# CONFIG_USE_PRIVATE_LIBGCC is not set

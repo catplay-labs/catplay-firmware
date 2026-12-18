@@ -6,7 +6,7 @@ new file mode 100644
 index 00000000..86b06822
 --- /dev/null
 +++ b/arch/mips/mach-jz47xx/x1600/tpl.c
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,355 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
 + * X1600 USB TPL: DDR2 + Innosilicon PHY, returning to the BootROM caller.
@@ -317,12 +317,48 @@ index 00000000..86b06822
 +	/* Failure must not return to a host which is about to upload into DRAM. */
 +	if (ddr_init())
 +		x1600_fel_recover();
-+#ifdef CONFIG_X1600_TPL_FLASH
++#if defined(CONFIG_X1600_TPL_FLASH) || defined(CONFIG_X1600_TPL_NAND)
 +	gd->ram_base = 0x80000000;
 +	gd->ram_size = 64 * 1024 * 1024;
 +	/* Standard TPL malloc operates in DRAM, below the SPL load window. */
 +	gd->malloc_base = X1600_FLASH_SPL_BASE - 0x10000;
 +#else
 +	x1600_return_to_rom();
++#endif
++#ifdef CONFIG_X1600_TPL_NAND_BOOT
++	/* F2.4 PRODUCTION (ChatGPT Review #35/#36/#37): autonomous NAND-resident
++	 * SPL boot. After DDR init, initialise the SFC + NAND geometry, then
++	 * RETURN so _start switches to the DRAM stack (li sp,
++	 * CONFIG_CUSTOM_SYS_INIT_SP_ADDR - 32) and calls board_init_r() — the
++	 * framework dispatches the registered physical-NAND loader ON A PROPERLY-
++	 * SIZED DRAM STACK (Review #37 blocker #1: board_init_r must NOT run on
++	 * the small ROM stack). The loader reads + verifies the SPL uImage from
++	 * boot0@0x5000 and returns 0 so the framework jumps to the SPL (which
++	 * boots Linux). NO clean-ROM return, NO host dependency. Isolated from
++	 * every baseline variant (none sets X1600_TPL_NAND_BOOT). */
++	{
++		extern void x1600_tpl_nand_boot_main(void);
++		x1600_tpl_nand_boot_main();
++	}
++#endif
++#ifdef CONFIG_X1600_TPL_NAND_BOOT_VALIDATE
++	/* F2.4 VALIDATION-ONLY (ChatGPT Review #37 blocker #3 option b): publish
++	 * READY + clean-return (host-runnable two-phase flow). The continuation
++	 * reads+validates the boot0@0x5000 SPL via the EXACT F2.4 read path and
++	 * clean-returns with the validation record. Isolated from every baseline. */
++	{
++		extern void x1600_tpl_nand_boot_validate_main(void);
++		x1600_tpl_nand_boot_validate_main();
++	}
++#endif
++#ifdef CONFIG_X1600_TPL_NAND_BOOT_PROBE
++	/* LEAD F stage-probe (ChatGPT Review #39 Lead F): publish READY +
++	 * clean-return (host two-phase). The continuation reads+validates the
++	 * boot0@0x5000 SPL, records STAGE_JUMP, then RETURNS 0 so the framework
++	 * jumps to the NAND-loaded SPL (production autonomous behaviour). Isolated. */
++	{
++		extern void x1600_tpl_nand_boot_probe_main(void);
++		x1600_tpl_nand_boot_probe_main();
++	}
 +#endif
 +}

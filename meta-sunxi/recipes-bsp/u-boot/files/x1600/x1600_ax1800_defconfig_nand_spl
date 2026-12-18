@@ -1,0 +1,30 @@
+# F2.1 production NAND-aware SPL: load the Linux FIT from SPI-NAND (opt-in).
+#
+# Mirrors the nand-diag fragment's non-DM SPI configuration (the 0038 SPL reader
+# requires !SPL_DM_SPI; the SFC engine is built non-DM via SPL_SPI_INGENIC_SFC),
+# and enables CONFIG_X1600_SPL_NAND so spl_boot_device() returns BOOT_DEVICE_NAND
+# and the production spl-nand.c loader is linked in.
+#
+# This fragment applies to the nand-spl variant ONLY — production/recovery/NOR
+# variants keep the DM SPI stack and stay byte-identical. X1600_TPL_FLASH stays
+# inherited from the base defconfig but is inert here (the nand-spl variant builds
+# spl/u-boot-spl.bin only — no TPL artifacts, no NOR packaging).
+#
+# ChatGPT Review #23: explicit dependencies; does NOT depend on X1600_TPL_FLASH.
+# X1600_TPL_FLASH stays inherited (=y from the base defconfig) but is INERT here,
+# exactly as in the nand-diag variant: an SPL-only build does not build the TPL
+# objects, so the NOR TPL loader path is never used. X1600_SPL_NAND does NOT
+# depend on !X1600_TPL_FLASH (that would block the symbol when the base sets it
+# =y, and disabling it would break the SFC core linking — see build 35).
+CONFIG_X1600_SPL_NAND=y
+# CONFIG_DM_SPI is not set
+# CONFIG_SPL_DM_SPI is not set
+# CONFIG_SPL_SPI is not set
+# U-Boot's private MIPS libgcc ships only ashldi3/ashrdi3/lshrdi3/udivdi3;
+# the 0038 reader's u64 offset%block_size needs __umoddi3, so use the
+# toolchain libgcc instead (complete; variant-scoped).
+# CONFIG_USE_PRIVATE_LIBGCC is not set
+CONFIG_SPL_SPI_INGENIC_SFC=y
+CONFIG_SPL_MTD_SPI_NAND=y
+# The production loader is FIT-only; legacy image support stays available in the
+# overall config for the future TPL-to-SPL stage but is not used here.

@@ -57,6 +57,9 @@ pub struct FlashOptions {
 #[derive(Clone, Copy, Debug)]
 pub enum Boot0Platform {
     V851s,
+    /// Carlinkit Mini Ultra (Ingenic X1600, SPI-NAND). Single ROM-loaded copy at
+    /// physical page 0; no A/B bootloader redundancy (ChatGPT Review #34).
+    X1600,
 }
 
 impl Boot0Platform {
@@ -64,14 +67,19 @@ impl Boot0Platform {
         let fd = SmallFd::open_readonly("/proc/device-tree/compatible").ok()?;
         let mut compatible = [0u8; 512];
         let n = fd.read(&mut compatible).ok()?;
-        if compatible[..n]
+        let blob = &compatible[..n];
+        if blob
             .windows(b"catplay,v851s3-aic8800d80".len())
             .any(|item| item == b"catplay,v851s3-aic8800d80")
         {
-            Some(Self::V851s)
-        } else {
-            None
+            return Some(Self::V851s);
         }
+        // Carlinkit Mini Ultra reports "carlinkit,mini-ultra ingenic,x1600".
+        // Match the X1600 SoC identity so the single-copy boot0 policy applies.
+        if blob.windows(b"ingenic,x1600".len()).any(|item| item == b"ingenic,x1600") {
+            return Some(Self::X1600);
+        }
+        None
     }
 }
 
@@ -102,6 +110,153 @@ const V851S_BOOT0: [Boot0Slot; 8] = [
     Boot0Slot::new(448, 64),
 ];
 
+// X1600 (Carlinkit Mini Ultra): the stock boot0 is a SINGLE copy at physical
+// page 0 of eraseblock 0 (ChatGPT Review #34 / F1-offline-stock-boot0-decoded:
+// the BootROM header signature appears exactly once in the 128 MiB dump). One
+// slot, 64-page (131072 B = one eraseblock) capacity. The BootROM NAND
+// boot-copy search algorithm is not fully documented; reproduce the known
+// stock single-copy placement rather than invent a redundancy policy.
+const X1600_BOOT0: [Boot0Slot; 1] = [
+    Boot0Slot::new(0, 64),
+];
+
+// X1600 boot0 image size contract. The 36 KiB boot-cache region holds only the
+// ROM-loaded initial stage (TPL); the bundle also carries an independently
+// loaded SPL uImage, so the bundle may exceed 36 KiB. Cap the bundle at one
+// eraseblock (131072 B) so it cannot overlap the next slot and stays within
+// the single physical eraseblock the ROM loads from. This is an X1600-specific
+// limit, NOT the V851S eGON 0x1e000 restriction.
+//
+// NOT TRANSACTIONAL (ChatGPT #45): writing boot0 last makes a failed kernel/
+// persist write safe, but power loss between erasing and programming physical
+// eraseblock 0 can still brick the device. The OTA path cannot make the
+// single-copy ROM slot atomic; document it as a known limitation.
+const X1600_BOOT0_MAX: usize = 131072;
+
+// ---- X1600 NAND boot0 format validation (ChatGPT Review #45) ----------------
+// Mirrors the mk-nand-image.py generator contract field-for-field so a
+// NOR-framed or malformed bundle is REJECTED in preflight, before any erase.
+// The bitbake defect that bricked a test unit shipped u-boot-flash.bin (NOR
+// framing: media byte 0xaa, NOR TPL/SPL) as the NAND machine's boot0; the
+// flasher wrote it verbatim and the BootROM hung with no USB fallback.
+const X1600_BOOTROM_SIG: [u8; 8] = [0x06, 0x05, 0x04, 0x03, 0x02, 0x55, 0xaa, 0x55];
+const X1600_NAND_MEDIA: u8 = 0x00; // byte 8: 0x00 = NAND (NOR generator uses 0xaa)
+const X1600_NAND_GEOM: [u8; 2] = [0x02, 0x02]; // bytes 10-11: GD5F1GM7 geometry
+const X1600_SPL_OFFSET: usize = 0x5000;
+const X1600_SPL_ADDRESS: u32 = 0x81800000;
+const X1600_HEADER_SIZE: usize = 0x800;
+const X1600_PARAMS_OFFSET: usize = 0x100;
+
+/// CRC-7/MMC as used by Ingenic's spi_checksum and the X1600 BootROM
+/// (same algorithm as mk-nand-image.py's crc7).
+fn crc7_bootrom(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &value0 in data {
+        let mut value = value0;
+        for _ in 0..8 {
+            crc = crc.wrapping_shl(1);
+            if (value ^ crc) & 0x80 != 0 {
+                crc ^= 0x09;
+            }
+            value = value.wrapping_shl(1);
+        }
+        crc &= 0x7f;
+    }
+    crc
+}
+
+/// Standard CRC-32 (zlib polynomial), as embedded in uImage headers.
+fn crc32_uimage(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn be_u32(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ])
+}
+
+/// Validate a complete X1600 NAND-framed boot0 bundle (header + TPL + SPL
+/// uImage) against the BootROM's expectations. Every check maps to a field
+/// mk-nand-image.py writes; failure means the image must never reach NAND.
+fn validate_x1600_nand_boot0(image: &[u8]) -> Result<(), FlashError> {
+    let bad = || Err(FlashError::BadBoot0);
+    // Size contract: one eraseblock, SPL uImage (header + payload) present.
+    if image.len() > X1600_BOOT0_MAX || image.len() < X1600_SPL_OFFSET + 64 + 1 {
+        return bad();
+    }
+    // BootROM signature, NAND media identification, GD5F1GM7 geometry.
+    if !image.starts_with(&X1600_BOOTROM_SIG) {
+        return bad();
+    }
+    if image[8] != X1600_NAND_MEDIA {
+        return bad();
+    }
+    if image[10] != X1600_NAND_GEOM[0] || image[11] != X1600_NAND_GEOM[1] {
+        return bad();
+    }
+    // Header CRCs: byte 15 covers the header body, byte 14 the INGE params.
+    if image[15] != crc7_bootrom(&image[0..15]) {
+        return bad();
+    }
+    if image[14] != crc7_bootrom(&image[X1600_PARAMS_OFFSET..X1600_PARAMS_OFFSET + 0x100]) {
+        return bad();
+    }
+    if &image[X1600_PARAMS_OFFSET..X1600_PARAMS_OFFSET + 4] != &b"INGE"[..] {
+        return bad();
+    }
+    // TPL: total length field (0x800 + 4-aligned payload), payload CRC7.
+    let total = u16::from_le_bytes([image[12], image[13]]) as usize;
+    if total <= X1600_HEADER_SIZE || total > X1600_SPL_OFFSET || (total - X1600_HEADER_SIZE) % 4 != 0
+    {
+        return bad();
+    }
+    if image[9] != crc7_bootrom(&image[X1600_HEADER_SIZE..total]) {
+        return bad();
+    }
+    // SPL uImage at 0x5000: uncompressed MIPS U-Boot firmware at 0x81800000,
+    // both CRC32s valid, payload exactly fills the image to its end.
+    let spl = &image[X1600_SPL_OFFSET..];
+    if be_u32(spl, 0) != 0x27051956 {
+        return bad();
+    }
+    let size = be_u32(spl, 12) as usize;
+    if be_u32(spl, 16) != X1600_SPL_ADDRESS || be_u32(spl, 20) != X1600_SPL_ADDRESS {
+        return bad();
+    }
+    if spl[28] != 17 || spl[29] != 5 || spl[30] != 5 || spl[31] != 0 {
+        return bad();
+    }
+    if size + 64 != spl.len() {
+        return bad();
+    }
+    // uImage header CRC32 with the hcrc field itself zeroed.
+    let mut header_no_hcrc = vec![0u8; 64];
+    header_no_hcrc[..4].copy_from_slice(&spl[..4]);
+    header_no_hcrc[8..].copy_from_slice(&spl[8..64]);
+    if crc32_uimage(&header_no_hcrc) != be_u32(spl, 4) {
+        return bad();
+    }
+    if crc32_uimage(&spl[64..]) != be_u32(spl, 24) {
+        return bad();
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashError {
     InvalidOta,
@@ -111,6 +266,10 @@ pub enum FlashError {
     Geometry,
     ImageTooLarge,
     NoBoot0Slot,
+    /// X1600 boot0 is not NAND-framed (or structurally invalid). Rejected in
+    /// preflight, before any erase: writing a NOR-framed (or otherwise wrong)
+    /// boot0 to SPI-NAND hangs the BootROM with no USB fallback (ChatGPT #45).
+    BadBoot0,
     Io,
     Verify,
     Busy,
@@ -127,6 +286,10 @@ struct MtdDevice {
     fd: SmallFd,
     info: MtdInfo,
     flash_offset: u32,
+    /// False ONLY for regular-file test fakes (no MTD ioctls available):
+    /// is_bad() then reports "no bad-block table" instead of ENOTTY -> Io.
+    /// Production devices always query the bad-block table.
+    query_bad_blocks: bool,
 }
 
 struct Target<'a> {
@@ -197,8 +360,13 @@ pub fn flash_ota(package: &[u8], options: FlashOptions) -> Result<(), FlashError
         targets.push(target);
     }
 
-    // Activate a NOR boot image after all other sections have been verified.
-    targets.sort_by_key(|target| target.image.ty == "boot0" && !target.mtd.is_nand());
+    // Activate the boot image LAST, after all other sections (kernel, persist)
+    // are installed and verified. This applies to BOTH NOR and NAND boot0: the
+    // bootloader is the final activation step, so a kernel/persist failure never
+    // leaves a half-updated boot0 (ChatGPT Review #34 ordering requirement).
+    // sort_by_key is stable: non-boot0 sections keep package order, boot0 moves
+    // to the end.
+    targets.sort_by_key(|target| target.image.ty == "boot0");
     for target in &targets {
         println!("OTA: writing {}", target.image.ty);
         if target.image.ty == "boot0" && target.mtd.is_nand() {
@@ -261,6 +429,7 @@ impl MtdDevice {
             fd,
             info,
             flash_offset,
+            query_bad_blocks: true,
         })
     }
 
@@ -280,6 +449,11 @@ impl MtdDevice {
 
     fn is_bad(&self, offset: u32) -> Result<bool, FlashError> {
         if self.info.kind == MTD_NORFLASH {
+            return Ok(false);
+        }
+        if !self.query_bad_blocks {
+            // Regular-file test fake: no MTD ioctl interface, no bad-block
+            // table. Production devices always query (query_bad_blocks=true).
             return Ok(false);
         }
         let mut off = i64::from(offset);
@@ -453,6 +627,7 @@ fn linear_blocks(
 fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(), FlashError> {
     let slots = match platform {
         Boot0Platform::V851s => &V851S_BOOT0[..],
+        Boot0Platform::X1600 => &X1600_BOOT0[..],
     };
     let page = target.mtd.info.writesize;
     let erase = target.mtd.info.erasesize;
@@ -460,11 +635,27 @@ fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(),
     if target.mtd.flash_offset != 0 {
         return Err(FlashError::Geometry);
     }
-    if platform_is_v851s(platform) && page != 2048 {
+    if (platform_is_v851s(platform) || platform_is_x1600(platform)) && page != 2048 {
         return Err(FlashError::Geometry);
     }
+    // X1600: single-copy bundle must fit one eraseblock (X1600-specific contract,
+    // not the V851S eGON limit). Protects against slot overlap and the ROM's
+    // single-eraseblock load location.
+    if platform_is_x1600(platform) && target.image.data.len() > X1600_BOOT0_MAX {
+        return Err(FlashError::ImageTooLarge);
+    }
+    // X1600: enforce the supported NAND geometry and validate the boot0 FORMAT
+    // before any erase (ChatGPT #45). A NOR-framed or malformed bundle must
+    // fail the whole OTA operation here — preflight runs before the first
+    // erase — because writing it would hang the BootROM with no USB fallback.
+    if platform_is_x1600(platform) {
+        if erase != 131072 {
+            return Err(FlashError::Geometry);
+        }
+        validate_x1600_nand_boot0(target.image.data)?;
+    }
     // eGON length limit from the V851S ROM; also protects against slot overlap.
-    if target.image.data.len() > 0x1e000 {
+    if platform_is_v851s(platform) && target.image.data.len() > 0x1e000 {
         return Err(FlashError::ImageTooLarge);
     }
     for slot in slots {
@@ -498,6 +689,10 @@ fn prepare_boot0(target: &mut Target<'_>, platform: Boot0Platform) -> Result<(),
 
 fn platform_is_v851s(platform: Boot0Platform) -> bool {
     matches!(platform, Boot0Platform::V851s)
+}
+
+fn platform_is_x1600(platform: Boot0Platform) -> bool {
+    matches!(platform, Boot0Platform::X1600)
 }
 
 fn write_linear(target: &Target<'_>) -> Result<(), FlashError> {
@@ -555,6 +750,13 @@ fn write_boot0(target: &Target<'_>) -> Result<(), FlashError> {
         target.mtd.erase(block)?;
         for &start in &target.slots[first..slot_index] {
             target.mtd.write_and_verify(start, target.image.data)?;
+        }
+        // Full-eraseblock verification (ChatGPT Review #34): write_and_verify
+        // checks each programmed page individually, but re-compare the ENTIRE
+        // eraseblock here so the image, final-page padding, and erased data
+        // pages are all confirmed against the expected layout before activation.
+        if !target.mtd.block_matches(block, &expected) {
+            return Err(FlashError::Verify);
         }
         programmed += 1;
     }
@@ -648,6 +850,7 @@ mod tests {
                     ..Default::default()
                 },
                 flash_offset: 0,
+                query_bad_blocks: false,
             },
             blocks: vec![0, 128],
             slots: Vec::new(),
@@ -721,6 +924,193 @@ mod tests {
         );
         assert_eq!(offsets[0] / 0x40000, offsets[1] / 0x40000);
     }
+
+    #[test]
+    fn x1600_boot0_is_a_single_slot_at_page_zero() {
+        // One slot, physical page 0, 64-page (one eraseblock) capacity.
+        assert_eq!(X1600_BOOT0.len(), 1);
+        assert_eq!(X1600_BOOT0[0].start_page, 0);
+        assert_eq!(X1600_BOOT0[0].length_pages, 64);
+        assert_eq!(X1600_BOOT0[0].start_page * 2048, 0);
+        assert_eq!(X1600_BOOT0[0].length_pages * 2048, 131072);
+        assert!(platform_is_x1600(Boot0Platform::X1600));
+        assert!(!platform_is_v851s(Boot0Platform::X1600));
+    }
+
+    #[test]
+    fn x1600_boot0_rejects_oversized_bundle_and_wrong_page() {
+        let path = std::env::temp_dir().join(alloc::format!("c2a-x1600-{}", std::process::id()));
+        std::fs::write(&path, [0xff; 262144]).unwrap();
+        let image = valid_x1600_boot0();
+        let mut target = Target {
+            image: OtaImageSection {
+                ty: "boot0",
+                name: "boot0",
+                size: image.len() as u32,
+                md5: "",
+                crc: 0,
+                offset: 0,
+                data: &image,
+                crc_fail: false,
+                md5_fail: false,
+            },
+            mtd: MtdDevice {
+                fd: SmallFd::open(path.to_str().unwrap()).unwrap(),
+                info: MtdInfo {
+                    kind: MTD_NANDFLASH,
+                    size: 131072,
+                    erasesize: 131072,
+                    writesize: 2048,
+                    oobsize: 128,
+                    ..Default::default()
+                },
+                flash_offset: 0,
+                // Regular-file fake: no MEMGETBADBLOCK ioctl (ENOTTY); this
+                // test exercises the X1600 plan logic, not the bad-block
+                // query. (The test was latently broken before the validator
+                // work: the zero-byte image reached is_bad() and failed Io;
+                // CI never caught it because cargo build does not compile
+                // #[cfg(test)] modules.)
+                query_bad_blocks: false,
+            },
+            blocks: Vec::new(),
+            slots: Vec::new(),
+        };
+        // Valid X1600 boot0: single good slot at page 0, image fits one eraseblock.
+        prepare_target(
+            &mut target,
+            FlashOptions {
+                boot0: Some(Boot0Platform::X1600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target.slots, [0]);
+        // Bundle larger than one eraseblock is rejected (X1600-specific limit).
+        let big = [0u8; X1600_BOOT0_MAX + 1];
+        target.image.data = &big;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::ImageTooLarge)
+        );
+        // Wrong page size (not 2048) is rejected for X1600.
+        target.image.data = &image;
+        target.mtd.info.writesize = 512;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::Geometry)
+        );
+        // Unsupported eraseblock size (not 131072) is rejected for X1600
+        // (ChatGPT #45: enforce the supported geometry, not merely large-enough).
+        target.mtd.info.writesize = 2048;
+        target.mtd.info.erasesize = 65536;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::Geometry)
+        );
+        // A NOR-framed bundle (the real-world brick) is rejected in preflight,
+        // before any erase — even with valid geometry.
+        target.mtd.info.erasesize = 131072;
+        let nor = bricked_nor_boot0();
+        target.image.data = &nor;
+        assert_eq!(
+            prepare_target(&mut target, FlashOptions { boot0: Some(Boot0Platform::X1600), ..Default::default() }),
+            Err(FlashError::BadBoot0)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Synthetic but structurally VALID NAND-framed boot0 (16-byte dummy TPL +
+    /// 32-byte SPL uImage payload), mirroring mk-nand-image.py's make_image().
+    fn valid_x1600_boot0() -> Vec<u8> {
+        let tpl = [0xa5u8; 16];
+        let mut header = vec![0u8; X1600_HEADER_SIZE];
+        header[0..4].copy_from_slice(&0x03040506u32.to_le_bytes());
+        header[4..8].copy_from_slice(&0x55aa5502u32.to_le_bytes());
+        header[8..12].copy_from_slice(&0xffff00aau32.to_le_bytes());
+        header[8] = X1600_NAND_MEDIA;
+        header[9] = crc7_bootrom(&tpl);
+        header[10] = X1600_NAND_GEOM[0];
+        header[11] = X1600_NAND_GEOM[1];
+        header[12..14].copy_from_slice(&((X1600_HEADER_SIZE + tpl.len()) as u16).to_le_bytes());
+        header[X1600_PARAMS_OFFSET..X1600_PARAMS_OFFSET + 4].copy_from_slice(b"INGE");
+        header[14] = crc7_bootrom(&header[X1600_PARAMS_OFFSET..X1600_PARAMS_OFFSET + 0x100]);
+        header[15] = crc7_bootrom(&header[0..15]);
+
+        let spl_payload = [0x5au8; 32];
+        let mut spl = vec![0u8; 64 + spl_payload.len()];
+        spl[0..4].copy_from_slice(&0x27051956u32.to_be_bytes());
+        spl[12..16].copy_from_slice(&(spl_payload.len() as u32).to_be_bytes());
+        spl[16..20].copy_from_slice(&X1600_SPL_ADDRESS.to_be_bytes());
+        spl[20..24].copy_from_slice(&X1600_SPL_ADDRESS.to_be_bytes());
+        spl[28] = 17;
+        spl[29] = 5;
+        spl[30] = 5;
+        spl[31] = 0;
+        spl[64..].copy_from_slice(&spl_payload);
+        // dcrc FIRST: the uImage hcrc covers the whole header INCLUDING the
+        // stored dcrc field (only hcrc itself is zeroed for its own CRC).
+        spl[24..28].copy_from_slice(&crc32_uimage(&spl_payload).to_be_bytes());
+        let mut header_no_hcrc = vec![0u8; 64];
+        header_no_hcrc[..4].copy_from_slice(&spl[..4]);
+        header_no_hcrc[8..].copy_from_slice(&spl[8..64]);
+        spl[4..8].copy_from_slice(&crc32_uimage(&header_no_hcrc).to_be_bytes());
+
+        let mut image = header;
+        image.extend_from_slice(&tpl);
+        image.resize(X1600_SPL_OFFSET, 0xff);
+        image.extend_from_slice(&spl);
+        image
+    }
+
+    /// The exact header of the NOR-framed u-boot-flash.bin that bricked a test
+    /// unit (media byte 0xaa, geometry ff ff), embedded verbatim as a negative
+    /// regression fixture (ChatGPT #45): a real-world failure artifact, not a
+    /// hypothetical malformed image.
+    fn bricked_nor_boot0() -> Vec<u8> {
+        let bricked_header: [u8; 16] = [
+            0x06, 0x05, 0x04, 0x03, 0x02, 0x55, 0xaa, 0x55, 0xaa, 0x74, 0xff, 0xff, 0x68, 0x4d,
+            0x54, 0x25,
+        ];
+        let mut image = Vec::from(bricked_header);
+        image.resize(X1600_SPL_OFFSET, 0xff);
+        image.extend_from_slice(&[0u8; 128]);
+        image
+    }
+
+    #[test]
+    fn x1600_boot0_validator_accepts_nand_framed_bundle() {
+        let image = valid_x1600_boot0();
+        assert_eq!(validate_x1600_nand_boot0(&image), Ok(()));
+    }
+
+    #[test]
+    fn x1600_boot0_validator_rejects_the_bricked_nor_bundle() {
+        assert_eq!(
+            validate_x1600_nand_boot0(&bricked_nor_boot0()),
+            Err(FlashError::BadBoot0)
+        );
+    }
+
+    #[test]
+    fn x1600_boot0_validator_rejects_mutations() {
+        let base = valid_x1600_boot0();
+        // Media byte flipped to NOR framing.
+        let mut nor = base.clone();
+        nor[8] = 0xaa;
+        assert_eq!(validate_x1600_nand_boot0(&nor), Err(FlashError::BadBoot0));
+        // One TPL byte corrupted -> payload CRC7 fails.
+        let mut tpl_bad = base.clone();
+        tpl_bad[X1600_HEADER_SIZE] ^= 0x01;
+        assert_eq!(validate_x1600_nand_boot0(&tpl_bad), Err(FlashError::BadBoot0));
+        // SPL payload truncated -> size no longer fills the image.
+        let short = Vec::from(&base[..base.len() - 4]);
+        assert_eq!(validate_x1600_nand_boot0(&short), Err(FlashError::BadBoot0));
+        // SPL load address wrong.
+        let mut addr_bad = base.clone();
+        addr_bad[X1600_SPL_OFFSET + 16] ^= 0x01;
+        assert_eq!(validate_x1600_nand_boot0(&addr_bad), Err(FlashError::BadBoot0));
+    }
     #[test]
     fn nor_boot0_is_linear_without_platform_slots_or_badblock_queries() {
         let path = std::env::temp_dir().join(alloc::format!("c2a-nor-plan-{}", std::process::id()));
@@ -748,6 +1138,7 @@ mod tests {
                     ..Default::default()
                 },
                 flash_offset: 0,
+                query_bad_blocks: false,
             },
             blocks: Vec::new(),
             slots: Vec::new(),

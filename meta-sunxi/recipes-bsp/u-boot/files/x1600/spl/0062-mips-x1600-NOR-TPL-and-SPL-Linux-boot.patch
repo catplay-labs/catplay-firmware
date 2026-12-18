@@ -67,7 +67,7 @@ new file mode 100644
 index 00000000..3f9dbcfc
 --- /dev/null
 +++ b/arch/mips/mach-jz47xx/x1600/spl.c
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +#include <config.h>
 +#include <x1600_boot.h>
@@ -101,7 +101,11 @@ index 00000000..3f9dbcfc
 +
 +u32 spl_boot_device(void)
 +{
++#ifdef CONFIG_X1600_SPL_NAND
++	return BOOT_DEVICE_NAND;
++#else
 +	return BOOT_DEVICE_SPI;
++#endif
 +}
 +
 +int board_fit_config_name_match(const char *name)

@@ -95,7 +95,7 @@ new file mode 100644
 index 00000000..be6525ff
 --- /dev/null
 +++ b/board/ingenic/ax1800/Kconfig
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,105 @@
 +if TARGET_X1600_AX1800
 +config SYS_BOARD
 +	default "ax1800"
@@ -120,6 +120,87 @@ index 00000000..be6525ff
 +	select TPL_SYS_MALLOC_F
 +	select TPL_SYS_MALLOC_SIMPLE
 +	select TPL_LIBCOMMON_SUPPORT
++
++config X1600_TPL_NAND
++	bool "Load the DRAM SPL uImage from SPI-NAND in TPL (ChatGPT Review #26 F2.2)"
++	depends on TARGET_X1600_AX1800 && TPL
++	select TPL_SPI_INGENIC_SFC
++	select TPL_CRC32
++	select TPL_LIBGENERIC_SUPPORT
++	select TPL_FRAMEWORK
++	select TPL_LIBCOMMON_SUPPORT
++	select TPL_SYS_MALLOC_F
++	select TPL_SYS_MALLOC_SIMPLE
++	select TPL_MTD_SPI_NAND
++	select X1600_SPINAND_BACKEND
++	help
++	  A thin NAND-aware TPL that loads the DRAM SPL uImage from SPI-NAND
++	  (instead of NOR). Reuses the shared X1600_SPINAND_BACKEND + the TPL-phase
++	  SPI-NAND reader (TPL_MTD_SPI_NAND). Does NOT select the NOR-specific
++	  TPL_SPI / TPL_SPI_FLASH_SUPPORT / TPL_SPI_LOAD / legacy-image selects that
++	  X1600_TPL_FLASH pulls in. Read-only: never writes or erases NAND. Separate
++	  variant; does not affect the NOR/recovery/TPL-proper baseline artifacts.
++
++config X1600_TPL_NAND_BOOT
++	bool "X1600 NAND TPL F2.4 autonomous NAND-resident SPL boot (production)"
++	depends on TARGET_X1600_AX1800 && TPL
++	select X1600_TPL_NAND
++	select X1600_SPINAND_BACKEND
++	select TPL_MTD_SPI_NAND
++	help
++	  PRODUCTION milestone F2.4 (ChatGPT Review #35/#36): the autonomous
++	  first stage the X1600 BootROM loads from SFC NAND. After DDR init it
++	  initialises the SFC + NAND geometry and enters board_init_r(); the
++	  framework dispatches the registered physical-NAND loader, which reads
++	  + verifies the SPL uImage from boot0@0x5000 (architecture B) and
++	  returns 0 so the framework jump_to_image()s to the SPL, which loads
++	  the Linux FIT and boots Linux. NO clean-ROM return, NO host dependency
++	  (unlike the diagnostic variants). Read-only with respect to storage;
++	  inert in every baseline variant.
++
++config X1600_SPINAND_BACKEND
++	bool "X1600 SPI-NAND shared SFC backend (read-only)"
++	depends on TARGET_X1600_AX1800 && SPL
++	select SPL_MTD_SPI_NAND
++	select SPL_SPI_INGENIC_SFC
++	help
++	  The shared Ingenic SFC SPI-NAND transport + GigaDevice GD5F1GM7 (0xd8:0x91)
++	  chip geometry, extracted from the F1 read-only diagnostic (ChatGPT Review
++	  #22). Both the production SPL NAND loader and the F1 diagnostic use this
++	  backend, so diagnostic validation validates the production read path. Never
++	  writes or erases NAND.
++
++config X1600_SPL_NAND
++	bool "X1600 NAND-aware SPL: load the Linux FIT from SPI-NAND"
++	depends on TARGET_X1600_AX1800 && SPL
++	select X1600_SPINAND_BACKEND
++	help
++	  Production SPL that loads the Linux FIT image from the SPI-NAND kernel
++	  partition (ChatGPT Review #23). Uses the shared X1600_SPINAND_BACKEND and
++	  the generic non-DM SPI-NAND reader (SPL_MTD_SPI_NAND), with PARTITION-
++	  RELATIVE addressing derived from C2A_MTD_KERNEL_OFFSET / size. Does NOT
++	  depend on the NOR-oriented X1600_TPL_FLASH (it may stay inherited-but-inert,
++	  as in the nand-diag variant: an SPL-only build does not build the TPL
++	  objects). Read-only: never writes or erases NAND. spl_boot_device() returns
++	  BOOT_DEVICE_NAND when set.
++
++config X1600_NAND_KERNEL_OFFSET
++	hex "SPI-NAND kernel partition offset (injected by u-boot-x1600.inc)"
++	depends on X1600_SPL_NAND
++	default 0x200000
++	help
++	  Physical NAND offset of the kernel partition, derived at build time from
++	  C2A_MTD_KERNEL_OFFSET. The NAND SPL reader uses it (via first_block) to
++	  address the kernel partition relative to the device start.
++
++config X1600_NAND_KERNEL_SIZE
++	hex "SPI-NAND kernel partition size (injected by u-boot-x1600.inc)"
++	depends on X1600_SPL_NAND
++	default 0x1800000
++	help
++	  Size of the kernel partition in bytes, derived at build time from
++	  C2A_MTD_KERNEL_SIZE_BYTES. Bounds the partition-relative NAND reads.
++
 diff --git a/board/ingenic/ax1800/Makefile b/board/ingenic/ax1800/Makefile
 new file mode 100644
 index 00000000..bcca1a9f
