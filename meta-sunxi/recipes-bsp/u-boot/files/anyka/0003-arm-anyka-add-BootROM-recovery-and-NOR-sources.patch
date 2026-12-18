@@ -9,7 +9,7 @@ diff --git a/board/anyka/ak3918av130/anyka-spl.config b/board/anyka/ak3918av130/
 new file mode 100644
 --- /dev/null
 +++ b/board/anyka/ak3918av130/anyka-spl.config
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,49 @@
 +CONFIG_SPL=y
 +CONFIG_SPL_FRAMEWORK=y
 +CONFIG_SPL_BOARD_INIT=y
@@ -49,6 +49,8 @@ new file mode 100644
 +# CONFIG_SPL_SPI_FLASH_TINY is not set
 +CONFIG_SPL_SPI_FLASH_ZBIT=y
 +CONFIG_SPL_SPI_FLASH_WINBOND=y
++CONFIG_SPL_SPI_FLASH_BOYA=y
++CONFIG_SPL_SPI_FLASH_XMC=y
 +CONFIG_SPL_SPI_LOAD=y
 +CONFIG_SYS_SPI_KERNEL_OFFS=0x20000
 +CONFIG_SYS_SPI_U_BOOT_OFFS=0x20000
