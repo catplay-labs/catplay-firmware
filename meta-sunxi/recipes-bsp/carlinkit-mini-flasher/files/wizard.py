@@ -52,6 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--uboot", default=str(bundle_dir / (MACHINE + "-u-boot-proper.bin")))
     parser.add_argument("--staging-tpl", default=str(bundle_dir / (MACHINE + "-u-boot-flash-tpl.bin")))
     parser.add_argument("--staging-uboot", default=str(bundle_dir / (MACHINE + "-u-boot-staging-proper.bin")))
+    parser.add_argument("--confirm", action="store_true", help="Wait for confirmation before every step")
     args = parser.parse_args(argv)
     if args.already_recov and (args.staging or args.staging_proper):
         parser.error("--already-recov cannot be combined with --staging or --staging-proper")
@@ -71,11 +72,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def run_step(script: str, argv: list[str], *, usb_access: bool = False) -> int:
+def run_step(script: str, argv: list[str], confirm: bool, *, usb_access: bool = False) -> int:
     command = [sys.executable, str(Path(__file__).resolve().parent / script), *argv]
     if usb_access and os.name == "posix" and os.geteuid() != 0:
         command.insert(0, "sudo")
     print(f"[*] {shlex.join(command)}", flush=True)
+
+    # Loop to retry on invalid input
+    while confirm:
+        confirm_res = input("[*] Execute step? [Yes/no/skip] ")[:1].lower()
+        if confirm_res == "y" or confirm_res == "":
+            break
+        elif confirm_res == "n":
+            print("[!] Cancelled", file=sys.stderr)
+            return 130
+        elif confirm_res == "s":
+            print("[!] Skipped", file=sys.stderr)
+            return 0
+
     rc = subprocess.run(command).returncode
     if rc != 0:
         print(f"[!] Step failed with exit code {rc}", file=sys.stderr)
@@ -108,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
                 reboot_args = ["--mode", "vendor_request"]
             else:
                 reboot_args = ["--mode", "ultra_exploit", "--early-host", PRESETS[args.preset]]
-            rc = run_step("reboot2recovery.py", reboot_args, usb_access=True)
+            rc = run_step("reboot2recovery.py", reboot_args, args.confirm, usb_access=True)
             if rc != 0:
                 return rc
 
@@ -119,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                 loader_args = ["--staging-proper", "--tpl", args.tpl, "--proper", args.staging_uboot]
             else:
                 loader_args = ["--tpl", args.tpl, "--kernel", args.fit, "--proper", args.uboot]
-            rc = run_step("recovery_fit.py", loader_args, usb_access=True)
+            rc = run_step("recovery_fit.py", loader_args, args.confirm, usb_access=True)
             if rc != 0:
                 return rc
 
@@ -128,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
                           getattr(args, args.flash_format)]
             if args.keep_persist:
                 flash_args.append("--keep-persist")
-            return run_step("flash.py", flash_args)
+            return run_step("flash.py", flash_args, args.confirm)
         return 0
     except KeyboardInterrupt:
         print("cancelled", file=sys.stderr)

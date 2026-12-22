@@ -60,6 +60,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--staging-uboot", help="Staging U-Boot (default: <machine>-u-boot-staging-proper.bin in bundle)")
     p.add_argument("--staging-spl", help="Anyka staging SPL (default: <machine>-u-boot-staging-spl.bin)")
     p.add_argument("--extra-bootargs", default="", help="Append kernel arguments to the recovery FIT")
+    p.add_argument("--confirm", action="store_true", help="Wait for confirmation before every step")
     args = p.parse_args(argv)
     if args.already_recov and (args.staging or args.staging_proper):
         p.error("--already-recov cannot be combined with --staging or --staging-proper")
@@ -111,7 +112,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def run_step(script: str, argv: list[str]) -> int:
+def run_step(script: str, argv: list[str], confirm: bool) -> int:
     path_options = {
         "recov.py": {"--fel-spl", "--u-boot", "--kernel", "--staging-egon", "--staging-spl"},
         "flash.py": {"--fw", "--ota"},
@@ -121,6 +122,19 @@ def run_step(script: str, argv: list[str]) -> int:
     command = [sys.executable, str(Path(__file__).resolve().parent / script), *argv]
     display_command = [Path(sys.executable).name, os.path.relpath(command[1]), *argv]
     print(f"[*] {shlex.join(display_command)}", flush=True)
+
+    # Loop to retry on invalid input
+    while confirm:
+        confirm_res = input("[*] Execute step? [Yes/no/skip] ")[:1].lower()
+        if confirm_res == "y" or confirm_res == "":
+            break
+        elif confirm_res == "n":
+            print("[!] Cancelled", file=sys.stderr)
+            return 130
+        elif confirm_res == "s":
+            print("[!] Skipped", file=sys.stderr)
+            return 0
+
     rc = subprocess.run(command).returncode
     if rc != 0:
         print(f"[!] Step failed with exit code {rc}", file=sys.stderr)
@@ -151,14 +165,18 @@ def main(argv: list[str] | None = None) -> int:
         if not args.already_recov and not args.already_fel:
             if args.refresh:
                 reboot_args = ["--mode", "vendor_request", "--platform", args.platform]
-                rc = run_step("reboot2recovery.py", reboot_args)
+                rc = run_step("reboot2recovery.py", reboot_args, args.confirm)
             elif args.platform == "anyka":
-                rc = run_step("reboot2recovery.py", [
-                    "--mode", "ultra_exploit", "--platform", "anyka",
-                    "--early-host", PRESETS[args.preset],
-                ])
+                rc = run_step(
+                    "reboot2recovery.py",
+                    [
+                        "--mode", "ultra_exploit", "--platform", "anyka",
+                        "--early-host", PRESETS[args.preset],
+                    ],
+                    args.confirm
+                )
             elif args.platform == "v821":
-                rc = run_step("cpbox2fel.py", [args.preset])
+                rc = run_step("cpbox2fel.py", [args.preset], args.confirm)
             else:
                 rc = 0
             if rc != 0:
@@ -185,14 +203,14 @@ def main(argv: list[str] | None = None) -> int:
                 ])
             else:
                 argv.extend(["--fel-spl", args.spl, "--u-boot", args.uboot, "--kernel", args.kernel])
-            rc = run_step("recov.py", argv)
+            rc = run_step("recov.py", argv, args.confirm)
             if rc != 0:
                 return rc
         if not args.no_flash and args.flash_format:
             firmware = ["--" + args.flash_format, getattr(args, args.flash_format)]
             if args.keep_persist:
                 firmware.append("--keep-persist")
-            rc = run_step("flash.py", ["--host", "192.168.51.2", *firmware])
+            rc = run_step("flash.py", ["--host", "192.168.51.2", *firmware], args.confirm)
             return rc
         return 0
     except KeyboardInterrupt:
